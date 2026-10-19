@@ -873,6 +873,7 @@ dependencies = [
  "blake3",
  "bytes",
  "console_error_panic_hook",
+ "crc32fast",
  "file-format",
  "fips204",
  "flate2",
