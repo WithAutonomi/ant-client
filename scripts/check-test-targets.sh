@@ -11,14 +11,6 @@
 # Extra target names can be passed as arguments; CI passes a made-up one to
 # prove the check can fail.
 set -euo pipefail
-
-# Targets no workflow can run, each with the reason. Every test in them must be
-# #[ignore]d with that reason, and the command to run them lives in
-# .github/workflows/heavy-tests.yml.
-by_hand=(
-  # Peaks at about 70 GB of temporary disk, more than a GitHub runner has.
-  e2e_upload_costs
-)
 cd "$(dirname "$0")/.."
 
 metadata=$(cargo metadata --no-deps --format-version 1)
@@ -30,22 +22,8 @@ runs=$(cat .github/workflows/*.yml | tr -d '\r' | sed -E 's/(^|[[:space:]])#.*$/
 
 missing=""
 for t in $targets "$@"; do
-  for h in "${by_hand[@]}"; do [ "$t" = "$h" ] && continue 2; done
   if ! grep -qE -- "--test[ =]${t}([^A-Za-z0-9_-]|$)" <<<"$runs"; then
     missing="$missing $t"
-  fi
-done
-# A by-hand target must stay out of every run: each of its tests is #[ignore]d.
-for h in "${by_hand[@]}"; do
-  src=$(jq -r --arg t "$h" '.packages[].targets[] | select(.name == $t) | .src_path' <<<"$metadata" | tr -d '\r')
-  if [ -z "$src" ]; then
-    missing="$missing $h(listed as by-hand, but Cargo has no such target)"
-    continue
-  fi
-  tests=$(grep -cE '^[[:space:]]*#\[(tokio::)?test' "$src" || true)
-  ignored=$(grep -cE '^[[:space:]]*#\[ignore' "$src" || true)
-  if [ "$tests" -eq 0 ] || [ "$tests" -ne "$ignored" ]; then
-    missing="$missing $h(by-hand, but $ignored of its $tests tests are #[ignore]d)"
   fi
 done
 if [ -n "$bins" ] && ! grep -qE -- "--bins([^A-Za-z0-9_-]|$)" <<<"$runs"; then
@@ -54,9 +32,8 @@ fi
 
 echo "test targets: $(echo $targets)"
 echo "bin targets: $(echo $bins)"
-echo "run by hand: ${by_hand[*]}"
 if [ -n "$missing" ]; then
   echo "::error::not run by any workflow:$missing"
   exit 1
 fi
-echo "every test target is run by a workflow or listed as run by hand"
+echo "every test target is run by a workflow"

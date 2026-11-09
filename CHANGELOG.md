@@ -75,10 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Internal
 - CI runs every test target: the 31 tests inside the `ant` binary, `datamap_file`,
   `log_forward_integration`, doc tests, `e2e_pointer` and `e2e_huge_file`'s light tests, which no
-  job ran before. The 1 and 4 GB round trips run with `--release` in a new weekly
-  `heavy-tests.yml`; the 8 GB test and `e2e_upload_costs` need more disk than a runner has and
-  are `#[ignore]`d with a reason. A new `Test targets` job fails when a test target is in no
-  workflow. (V2-1866, #253)
+  job ran before. The 1, 4 and 8 GB round trips and `e2e_upload_costs` are `#[ignore]`d in PR
+  CI and run with `--release` in a new weekly `heavy-tests.yml`. A new `Test targets` job fails
+  when a test target is in no workflow. (V2-1866, #253)
 
 ## [0.3.12] - 2026-10-22
 

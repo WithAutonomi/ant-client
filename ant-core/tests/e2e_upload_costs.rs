@@ -3,7 +3,7 @@
 //! Uploads files of various sizes using both payment modes and reports
 //! the ANT token cost, gas cost, and chunk counts in a summary table.
 //!
-//! Run with: cargo test --release --test e2e_upload_costs -- --nocapture
+//! Run with: cargo test --release --test e2e_upload_costs -- --ignored --nocapture
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -180,11 +180,14 @@ fn print_table(results: &[CostResult]) {
 /// Uses smaller file sizes (10-500MB) for fast execution while still
 /// covering single-wave, multi-wave, and multi-batch-merkle scenarios.
 ///
+/// Peaks at about 70 GB of temporary disk: one testnet keeps every upload's
+/// chunks. `heavy-tests.yml` runs it weekly with `--release`.
+///
 /// Run with `--release` for 3-5x speedup:
 ///   cargo test --release --test e2e_upload_costs -- --ignored --nocapture
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-#[ignore = "heavy: needs about 70 GB of free disk, more than a GitHub runner has; run by hand with --release (V2-1866)"]
+#[ignore = "heavy: run with --release, weekly in heavy-tests.yml (V2-1866)"]
 async fn test_upload_cost_comparison() {
     // Need 20+ nodes for merkle payment pools (CANDIDATES_PER_POOL = 16)
     let testnet = MiniTestnet::start(20).await;
