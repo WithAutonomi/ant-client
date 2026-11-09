@@ -2,6 +2,14 @@
 //!
 //! Verifies that multi-GB files can be uploaded and downloaded without
 //! memory growing proportionally to file size, thanks to chunk spilling.
+//!
+//! The 1, 4 and 8 GB tests are `#[ignore]`d: debug builds starve the
+//! in-process testnet and fail with `InsufficientPeers`. PR CI runs the 64 MB
+//! and disk-space tests; `heavy-tests.yml` runs the 1 and 4 GB tests weekly
+//! with `--release`. Peak temporary disk is about six times the file size (1 GB
+//! test: 6 GB, 4 GB test: 25 GB), so the 8 GB test needs about 50 GB free:
+//!
+//!   cargo test --release -p ant-core --test e2e_huge_file -- --ignored --test-threads=1
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -226,6 +234,7 @@ fn verify_file_content(path: &std::path::Path, expected_size: u64) {
 /// high-water mark that could give false passes.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
+#[ignore = "heavy: run with --release, weekly in heavy-tests.yml (V2-1866)"]
 async fn test_huge_file_upload_download_1gb() {
     let (client, testnet) = setup_large().await;
 
@@ -358,6 +367,7 @@ async fn test_file_upload_disk_space_check() {
 /// 4 GB → ~1024 chunks → ~16 waves of 64 chunks each.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
+#[ignore = "heavy: run with --release, weekly in heavy-tests.yml (V2-1866)"]
 async fn test_huge_file_upload_download_4gb() {
     let file_size: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -454,6 +464,7 @@ async fn test_huge_file_upload_download_4gb() {
 /// Memory usage should be comparable to the 1 GB and 4 GB tests.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
+#[ignore = "heavy: needs about 50 GB of free disk, more than a GitHub runner has; run by hand with --release (V2-1866)"]
 async fn test_huge_file_upload_download_8gb() {
     let file_size: u64 = 8 * 1024 * 1024 * 1024;
 

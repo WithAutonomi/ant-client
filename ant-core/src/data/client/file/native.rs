@@ -3596,7 +3596,7 @@ impl Client {
     ///
     /// The channel item type is `Result<Bytes, Error>`, so the caller sets up:
     ///
-    /// ```ignore
+    /// ```text
     /// let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Error>>(8);
     /// ```
     ///

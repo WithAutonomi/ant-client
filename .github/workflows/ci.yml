@@ -30,6 +30,21 @@ jobs:
 
   # The release workflow's notes fallback and the train cut's changelog rotation only run at
   # release time, so their scripts are tested here, against fake `gh` and `git` (V2-1107).
+  test-targets:
+    name: Test targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that CI runs every test target
+        run: bash scripts/check-test-targets.sh
+      - name: Check that the check fails on a target nothing runs
+        run: |
+          if bash scripts/check-test-targets.sh not_a_real_target; then
+            echo "::error::check-test-targets.sh passed with a target no workflow runs"
+            exit 1
+          fi
+
   release-scripts:
     name: Release scripts
     runs-on: ubuntu-latest
@@ -138,33 +153,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install Foundry (direct release download)
-        # foundry-rs/foundry-toolchain calls foundryup which curls
-        # api.github.com unauthenticated to resolve the nightly tag.
-        # macOS runners on shared egress IPs hit the 60/h anonymous
-        # rate limit and the install 403s. Setting GITHUB_TOKEN does
-        # NOT help because foundryup ignores it. Instead: pull the
-        # pinned release tarball directly from the GitHub Releases CDN
-        # (no API call, no rate limit) and unpack to /usr/local/bin.
-        shell: bash
-        env:
-          FOUNDRY_VERSION: v1.7.1
-        run: |
-          set -euo pipefail
-          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-          arch="$(uname -m)"
-          case "$os-$arch" in
-            linux-x86_64)  asset="foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" ;;
-            darwin-arm64)  asset="foundry_${FOUNDRY_VERSION}_darwin_arm64.tar.gz" ;;
-            darwin-x86_64) asset="foundry_${FOUNDRY_VERSION}_darwin_amd64.tar.gz" ;;
-            *) echo "unsupported runner: $os-$arch"; exit 1 ;;
-          esac
-          url="https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/${asset}"
-          echo "downloading $url"
-          curl -sSL --retry 5 --retry-delay 5 "$url" -o /tmp/foundry.tar.gz
-          sudo tar -xzf /tmp/foundry.tar.gz -C /usr/local/bin anvil forge cast chisel
-          anvil --version
-          forge --version
+      - uses: ./.github/actions/install-foundry
       - name: Check out the pinned browser integration node
         shell: bash
         run: |
@@ -205,7 +194,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run unit tests
-        run: cargo test --lib --all
+        # --bins runs the tests inside the `ant` binary (ant-cli has no lib).
+        run: cargo test --workspace --lib --bins
+      - name: Run doc tests
+        run: cargo test --workspace --doc
+      - name: Run DataMap file and log forwarding integration tests
+        run: cargo test -p ant-core --test datamap_file --test log_forward_integration
       - name: Run self-encryption unit tests
         run: cargo test -p ant-core --test unit_self_encrypt
       - name: Run merkle unit tests
@@ -225,33 +219,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install Foundry (direct release download)
-        # foundry-rs/foundry-toolchain calls foundryup which curls
-        # api.github.com unauthenticated to resolve the nightly tag.
-        # macOS runners on shared egress IPs hit the 60/h anonymous
-        # rate limit and the install 403s. Setting GITHUB_TOKEN does
-        # NOT help because foundryup ignores it. Instead: pull the
-        # pinned release tarball directly from the GitHub Releases CDN
-        # (no API call, no rate limit) and unpack to /usr/local/bin.
-        shell: bash
-        env:
-          FOUNDRY_VERSION: v1.7.1
-        run: |
-          set -euo pipefail
-          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-          arch="$(uname -m)"
-          case "$os-$arch" in
-            linux-x86_64)  asset="foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" ;;
-            darwin-arm64)  asset="foundry_${FOUNDRY_VERSION}_darwin_arm64.tar.gz" ;;
-            darwin-x86_64) asset="foundry_${FOUNDRY_VERSION}_darwin_amd64.tar.gz" ;;
-            *) echo "unsupported runner: $os-$arch"; exit 1 ;;
-          esac
-          url="https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/${asset}"
-          echo "downloading $url"
-          curl -sSL --retry 5 --retry-delay 5 "$url" -o /tmp/foundry.tar.gz
-          sudo tar -xzf /tmp/foundry.tar.gz -C /usr/local/bin anvil forge cast chisel
-          anvil --version
-          forge --version
+      - uses: ./.github/actions/install-foundry
       - name: Run E2E tests (serial)
         run: cargo test -p ant-core --features test-utils --test e2e_chunk --test e2e_data --test e2e_file --test e2e_payment --test e2e_native_payment --test e2e_security --test e2e_cost_estimate --test e2e_adr0004 --test e2e_manifest -- --test-threads=1
 
@@ -276,33 +244,34 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install Foundry (direct release download)
-        # Bypass foundry-toolchain / foundryup because they 403 on
-        # macOS runners against the anonymous 60/h api.github.com
-        # rate limit (see e2e step above for full rationale).
-        shell: bash
-        env:
-          FOUNDRY_VERSION: v1.7.1
-        run: |
-          set -euo pipefail
-          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-          arch="$(uname -m)"
-          case "$os-$arch" in
-            linux-x86_64)  asset="foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" ;;
-            darwin-arm64)  asset="foundry_${FOUNDRY_VERSION}_darwin_arm64.tar.gz" ;;
-            darwin-x86_64) asset="foundry_${FOUNDRY_VERSION}_darwin_amd64.tar.gz" ;;
-            *) echo "unsupported runner: $os-$arch"; exit 1 ;;
-          esac
-          url="https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/${asset}"
-          echo "downloading $url"
-          curl -sSL --retry 5 --retry-delay 5 "$url" -o /tmp/foundry.tar.gz
-          sudo tar -xzf /tmp/foundry.tar.gz -C /usr/local/bin anvil forge cast chisel
-          anvil --version
-          forge --version
+      - uses: ./.github/actions/install-foundry
       - name: Run merkle E2E tests (35-node testnet)
         run: cargo test -p ant-core --test e2e_merkle -- --test-threads=1
         env:
           RUST_LOG: "warn"
+
+  test-pointer:
+    name: Pointer and large-file E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Its own job: on a 4-core host e2e_pointer took 18 min serially and
+    # e2e_huge_file 4 min, and the E2E job above already uses about 75 of its
+    # 110 min on Ubuntu (V2-1866).
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/install-foundry
+      - name: Run pointer E2E tests (ADR-0016, ADR-0018)
+        run: cargo test -p ant-core --features test-utils --test e2e_pointer -- --test-threads=1
+      - name: Run large-file E2E tests (64 MB round trip, disk-space check)
+        # The 1, 4 and 8 GB tests are #[ignore]d here; heavy-tests.yml runs
+        # them with --release.
+        run: cargo test -p ant-core --features test-utils --test e2e_huge_file -- --test-threads=1
 
   doc:
     name: Documentation
