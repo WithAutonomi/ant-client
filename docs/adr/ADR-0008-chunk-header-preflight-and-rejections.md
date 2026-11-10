@@ -88,6 +88,19 @@ limiter classification, corroboration thresholds, fallback success, pre-payment
 refusal, and terminal retry behavior. Run native and browser/WASM build checks,
 targeted upload tests, formatting, strict Clippy, and ADR governance checks.
 
+`ant-core/tests/e2e_chunk_admission.rs` is an opt-in paired-branch check until
+an enforcing node release is available. Run it with a local Cargo
+`patch.crates-io.ant-node.path` pointing to the companion node checkout and
+`--test e2e_chunk_admission -- --ignored --nocapture`; do not commit the
+temporary lockfile change. It starts 14 real QUIC nodes and Anvil, probes the
+node directly to bypass client preflight, checks that rejected inputs are
+absent from storage and cost no tokens or gas, then uploads and downloads
+self-encrypted file bytes with a real payment.
+The Chromium admission test in `browser-tests/webrtc.spec.js` also checks
+actionable errors before payment and a paid encrypted-file round trip over
+real WebRTC. Set `ANT_NODE_DIR` to the companion checkout for paired validation;
+ordinary browser CI keeps its released-node compatibility pin.
+
 ## Notes for AI-assisted work
 
 This ADR remains Proposed until human review. Accepted ADRs are immutable.
