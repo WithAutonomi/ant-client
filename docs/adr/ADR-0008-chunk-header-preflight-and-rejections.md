@@ -36,6 +36,9 @@ readers disabled. Validate before raw chunk payment, chunk preparation and
 batch wallet submission, and in the shared native/browser upload preflight.
 Validate proof-backed sends as well. Ordinary file uploads already self-encrypt
 their data; raw chunk APIs continue accepting opaque bytes without transforming them.
+The CLI reads file/stdin bytes and calls the public `data::validate_chunk_upload`
+before wallet or network setup, then passes those same bytes into execution.
+Missing credentials or an invalid bootstrap manifest must not hide this error.
 
 Recognize exactly this node StorageFailed message:
 
