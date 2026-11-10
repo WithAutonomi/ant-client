@@ -12,7 +12,8 @@ use ant_core::data::{Client, DataChunk, Error as DataError, MAX_CHUNK_SIZE};
 /// Chunk subcommands.
 #[derive(Subcommand, Debug)]
 pub enum ChunkAction {
-    /// Store a single chunk. Reads from FILE or stdin.
+    /// Store a single opaque chunk. For ordinary files, use `ant file upload`.
+    /// Reads from FILE or stdin.
     Put {
         /// Input file (reads from stdin if omitted).
         file: Option<PathBuf>,
@@ -47,7 +48,13 @@ impl ChunkAction {
                 let address = client
                     .chunk_put(Bytes::from(content))
                     .await
-                    .map_err(|e| anyhow::anyhow!("Chunk put failed: {e}"))?;
+                    .map_err(|e| {
+                        if matches!(e, DataError::ChunkUploadRejected { .. }) {
+                            anyhow::anyhow!("Chunk put failed: {e}. Use `ant file upload` to self-encrypt ordinary files.")
+                        } else {
+                            anyhow::anyhow!("Chunk put failed: {e}")
+                        }
+                    })?;
 
                 let hex_addr = hex::encode(address);
                 info!("Chunk stored at {hex_addr}");
