@@ -50,6 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#249).
 
 ### Fixed
+- On Linux, checking the version of a node binary or the `ant` binary no longer fails with
+  "Text file busy" when the file was written moments before. That check runs in `ant node add`,
+  `ant update`, and the daemon after a node upgrades itself. It now retries for up to about a
+  second while the file is still briefly held open for writing (V2-1915, #255).
 - Raw chunk uploads now preflight recognizable file headers before quoting or
   paying, including the shared native/browser upload pipeline. Use `ant file
   upload` for ordinary files; raw chunk APIs keep their opaque-byte semantics.
