@@ -1,26 +1,35 @@
 #!/usr/bin/env python3
 """Fail when CI does not run a test target that Cargo knows about (V2-1866).
 
-Every integration test target listed by `cargo metadata` must be the argument
-of `--test` in a `cargo test` command that some workflow step runs. If the
-workspace has a bin target, some `cargo test` command must also pass `--bins`
-(plain `--lib` skips the tests inside binaries). A new tests/*.rs file that
-nobody adds to a workflow then fails this check instead of silently never
-running.
+Every integration test target listed by `cargo metadata` must be run, with at
+least one of its tests selected, by a `cargo test` step in some workflow. If
+the workspace has a bin target, some such step must also pass `--bins` (plain
+`--lib` skips the tests inside binaries). A new tests/*.rs file that nobody
+adds to a workflow then fails this check instead of silently never running.
 
-Only commands count. The workflows are parsed as YAML, and only the `run:`
-scripts of steps are read, in .github/workflows/*.yml and the local composite
-actions. A job or step with `if: false` is skipped. Each script line is split
-into shell commands, and a target counts only when the command itself is
-`cargo test` (or `cargo +<toolchain> test`) and `--test <name>` comes before
-any `--`. A target named only in a step name, a comment, an `echo`, a
-`cargo build`, or after `--` (where it goes to the test binary, not to cargo)
-does not count. Anything the parser doesn't understand counts as not run, so
-the check errs towards failing.
+The check fails closed: a step counts only in the one form it fully
+understands, and anything else counts as not run.
+- The workflows (.github/workflows/*.yml) and the local composite actions are
+  parsed as YAML, and only the `run:` scripts of steps are read. A job or step
+  with `if: false` or `continue-on-error` set, or a step whose shell (its own
+  `shell:` or a `defaults.run.shell`) is not bash or sh, is skipped.
+- The whole script must be one command, made only of plain words (letters,
+  digits and `_-=.,/:+@%`), split over lines only with a trailing backslash.
+  Quotes, `$`, `#`, operators, redirects, heredocs and second commands all make
+  the script not understood. Every `cargo test` step in this repo already has
+  this form.
+- The command must be `cargo test` or `cargo +<toolchain> test`, optionally
+  after `NAME=value` words. `--test <name>`, `--test=<name>` and `--bins` count
+  only before `--`, and not with `--no-run`.
+- After `--`, only `--ignored`, `--include-ignored`, `--nocapture`,
+  `--show-output` and `--test-threads=<n>` are allowed. A filter, `--skip`,
+  `--exact` or `--list` makes the step not count.
+- The run must select a test: a plain run needs a test without #[ignore] in
+  the target's file, an `--ignored` run needs an #[ignore]d one.
 
 A target that no CI can run yet goes in NOT_RUN with the reason. Every test in
-it must be #[ignore]d, and it must not also be run by a workflow, so the entry
-has to go when the reason does.
+it must be #[ignore]d, and no workflow may run it, so the entry has to go when
+the reason does.
 
 Usage:
   check-test-targets.py [extra-target ...]   check the workflows; CI passes a
@@ -32,7 +41,6 @@ from __future__ import annotations
 
 import json
 import re
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -50,70 +58,78 @@ NOT_RUN = {
     "which isn't released (#254)",
 }
 
-# Words that can come before the command itself on a shell line.
-PREFIX_WORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "time", "{"}
-ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-OPERATOR_CHARS = set("&|;()<>")
+PLAIN_COMMAND = re.compile(r"[A-Za-z0-9_\-=.,/:+@% \t]+")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+HARNESS_FLAGS = {"--ignored", "--include-ignored", "--nocapture", "--show-output"}
+TEST_THREADS = re.compile(r"--test-threads=[0-9]+")
+TEST_ATTR = re.compile(r"^\s*#\[(tokio::)?test\b", re.M)
+IGNORE_ATTR = re.compile(r"^\s*#\[ignore\b", re.M)
 
 
-def disabled(node: dict) -> bool:
-    """True for a job or step whose `if:` is literally false."""
-    cond = node.get("if")
-    if cond is False:
+def is_false(value: object) -> bool:
+    if value is False:
         return True
-    if isinstance(cond, str):
-        expr = cond.strip()
+    if isinstance(value, str):
+        expr = value.strip()
         if expr.startswith("${{") and expr.endswith("}}"):
             expr = expr[3:-2].strip()
         return expr == "false"
     return False
 
 
+def skipped(node: dict) -> bool:
+    """True for a job or step that never runs, or whose failure doesn't fail CI."""
+    if is_false(node.get("if")):
+        return True
+    return "continue-on-error" in node and not is_false(node["continue-on-error"])
+
+
+def default_shell(node: dict, inherited: object) -> object:
+    """The shell a workflow's or job's `defaults.run.shell` sets, else the inherited one."""
+    defaults = node.get("defaults")
+    if isinstance(defaults, dict) and isinstance(defaults.get("run"), dict):
+        return defaults["run"].get("shell", inherited)
+    return inherited
+
+
 def run_scripts(doc: object) -> list[str]:
-    """The `run:` scripts of every enabled step in a workflow or composite action."""
+    """The `run:` scripts of every counted step in a workflow or composite action."""
     if not isinstance(doc, dict):
         return []
-    step_lists = []
+    step_lists = []  # (steps, the shell they default to)
+    workflow_shell = default_shell(doc, "bash")
     jobs = doc.get("jobs")
     if isinstance(jobs, dict):
         for job in jobs.values():
-            if isinstance(job, dict) and not disabled(job):
-                step_lists.append(job.get("steps"))
+            if isinstance(job, dict) and not skipped(job):
+                step_lists.append((job.get("steps"), default_shell(job, workflow_shell)))
     runs = doc.get("runs")
     if isinstance(runs, dict):
-        step_lists.append(runs.get("steps"))
+        step_lists.append((runs.get("steps"), "bash"))
     scripts = []
-    for steps in step_lists:
+    for steps, shell in step_lists:
         for step in steps if isinstance(steps, list) else []:
-            if isinstance(step, dict) and not disabled(step) and isinstance(step.get("run"), str):
+            if not isinstance(step, dict) or skipped(step):
+                continue
+            if step.get("shell", shell) not in ("bash", "sh"):
+                continue
+            if isinstance(step.get("run"), str):
                 scripts.append(step["run"])
     return scripts
 
 
-def shell_commands(script: str):
-    """Yield each simple command in a script as a list of words."""
-    script = re.sub(r"\\\r?\n", " ", script)
-    for line in script.splitlines():
-        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        try:
-            tokens = list(lexer)
-        except ValueError:
-            continue  # unbalanced quotes: not understood, so not counted
-        words: list[str] = []
-        for token in tokens + [";"]:
-            if token and set(token) <= OPERATOR_CHARS:
-                if words:
-                    yield words
-                words = []
-            else:
-                words.append(token)
+def single_command(script: str) -> list[str] | None:
+    """The words of a script that is one plain command, else None."""
+    text = re.sub(r"\\\r?\n", " ", script).strip()
+    if not text or not PLAIN_COMMAND.fullmatch(text):
+        return None
+    return text.split()
 
 
-def cargo_test_args(words: list[str]) -> list[str] | None:
-    """The cargo arguments (before any `--`) if `words` is a `cargo test` command."""
+def cargo_test(words: list[str]) -> tuple[list[str], str] | None:
+    """For a counted `cargo test` command: its cargo arguments and the test mode."""
     i = 0
-    while i < len(words) and (words[i] in PREFIX_WORDS or ASSIGNMENT.match(words[i])):
+    while i < len(words) and ASSIGNMENT.fullmatch(words[i]):
         i += 1
     if i >= len(words) or words[i].rsplit("/", 1)[-1] != "cargo":
         return None
@@ -123,31 +139,53 @@ def cargo_test_args(words: list[str]) -> list[str] | None:
     if i >= len(words) or words[i] != "test":
         return None
     args = words[i + 1 :]
-    return args[: args.index("--")] if "--" in args else args
+    cargo_args, harness_args = (args[: args.index("--")], args[args.index("--") + 1 :]) if "--" in args else (args, [])
+    if "--no-run" in cargo_args:
+        return None
+    if any(a not in HARNESS_FLAGS and not TEST_THREADS.fullmatch(a) for a in harness_args):
+        return None
+    if "--include-ignored" in harness_args:
+        mode = "all"
+    elif "--ignored" in harness_args:
+        mode = "ignored"
+    else:
+        mode = "plain"
+    return cargo_args, mode
 
 
-def coverage(docs: list[object]) -> tuple[set[str], bool]:
-    """The test targets that `cargo test` commands name, and whether any passes --bins."""
-    targets: set[str] = set()
+def coverage(docs: list[object]) -> tuple[dict[str, set[str]], bool]:
+    """Each target that counted `cargo test` steps run, with their modes; and --bins."""
+    targets: dict[str, set[str]] = {}
     bins = False
     for doc in docs:
         for script in run_scripts(doc):
-            for words in shell_commands(script):
-                args = cargo_test_args(words)
-                if args is None:
-                    continue
-                for j, arg in enumerate(args):
-                    if arg == "--test" and j + 1 < len(args):
-                        targets.add(args[j + 1])
-                    elif arg.startswith("--test="):
-                        targets.add(arg[len("--test=") :])
-                    elif arg == "--bins":
-                        bins = True
+            words = single_command(script)
+            parsed = cargo_test(words) if words else None
+            if parsed is None:
+                continue
+            args, mode = parsed
+            for j, arg in enumerate(args):
+                name = None
+                if arg == "--test" and j + 1 < len(args):
+                    name = args[j + 1]
+                elif arg.startswith("--test="):
+                    name = arg[len("--test=") :]
+                elif arg == "--bins":
+                    bins = True
+                if name:
+                    targets.setdefault(name, set()).add(mode)
     return targets, bins
 
 
-TEST_ATTR = re.compile(r"^\s*#\[(tokio::)?test\b", re.M)
-IGNORE_ATTR = re.compile(r"^\s*#\[ignore\b", re.M)
+def selects_a_test(modes: set[str], source: str) -> bool:
+    """True when one of the run modes selects at least one test in the source."""
+    tests = len(TEST_ATTR.findall(source))
+    ignored = len(IGNORE_ATTR.findall(source))
+    return (
+        ("all" in modes and tests > 0)
+        or ("plain" in modes and tests > ignored)
+        or ("ignored" in modes and ignored > 0)
+    )
 
 
 def all_ignored(source: str) -> bool:
@@ -184,57 +222,97 @@ def cargo_targets() -> tuple[dict[str, str], list[str]]:
 def check(extra: list[str]) -> int:
     tests, bin_targets = cargo_targets()
     run, bins_run = coverage(load_docs())
-    missing = [t for t in list(tests) + extra if t not in run and t not in NOT_RUN]
+    problems = []
+    for name in list(tests) + extra:
+        if name in NOT_RUN:
+            continue
+        if name not in run:
+            problems.append(name)
+        elif name in tests and not selects_a_test(run[name], Path(tests[name]).read_text(encoding="utf-8")):
+            problems.append(f"({name}: every run of it selects no tests)")
     if bin_targets and not bins_run:
-        missing.append(f"(bin targets {' '.join(bin_targets)}: no cargo test passes --bins)")
+        problems.append(f"(bin targets {' '.join(bin_targets)}: no cargo test passes --bins)")
     for name in NOT_RUN:
         if name not in tests:
-            missing.append(f"({name} is in NOT_RUN, but Cargo has no such target)")
+            problems.append(f"({name} is in NOT_RUN, but Cargo has no such target)")
         elif name in run:
-            missing.append(f"({name} is in NOT_RUN, but a workflow runs it: remove it from NOT_RUN)")
+            problems.append(f"({name} is in NOT_RUN, but a workflow runs it: remove it from NOT_RUN)")
         elif not all_ignored(Path(tests[name]).read_text(encoding="utf-8")):
-            missing.append(f"({name} is in NOT_RUN, but not all of its tests are #[ignore]d)")
+            problems.append(f"({name} is in NOT_RUN, but not all of its tests are #[ignore]d)")
     print(f"test targets: {' '.join(tests)}")
     print(f"bin targets: {' '.join(bin_targets)}")
     for name, reason in NOT_RUN.items():
         print(f"not run yet: {name}: {reason}")
-    if missing:
-        print(f"::error::not run by any workflow: {' '.join(missing)}")
+    if problems:
+        print(f"::error::not run by any workflow: {' '.join(problems)}")
         return 1
     print("every test target is run by a workflow or listed in NOT_RUN with a reason")
     return 0
 
 
-def workflow(*steps: dict, job_if: object = None) -> dict:
-    job: dict = {"runs-on": "ubuntu-latest", "steps": list(steps)}
-    if job_if is not None:
-        job["if"] = job_if
-    return {"jobs": {"j": job}}
+def workflow(*steps: dict, **job_keys: object) -> dict:
+    return {"jobs": {"j": {"runs-on": "ubuntu-latest", "steps": list(steps), **job_keys}}}
 
 
-# (what the fixture shows, workflow, targets it runs, whether it passes --bins)
+def run(script: str, **step_keys: object) -> dict:
+    return workflow({"run": script, **step_keys})
+
+
+# (what the fixture shows, workflow, {target: modes} it runs, whether it passes --bins)
 FIXTURES = [
-    ("plain cargo test", workflow({"run": "cargo test -p ant-core --test fake"}), {"fake"}, False),
-    ("--test=name form", workflow({"run": "cargo test --test=fake"}), {"fake"}, False),
-    ("toolchain and env prefix", workflow({"run": "RUST_LOG=off cargo +stable test --release --test fake"}), {"fake"}, False),
-    ("several targets", workflow({"run": "cargo test --test a --test b"}), {"a", "b"}, False),
-    ("line continuation", workflow({"run": "cargo test \\\n  --test fake \\\n  -- --test-threads=1"}), {"fake"}, False),
-    ("after cd &&", workflow({"run": "cd x && cargo test --test fake"}), {"fake"}, False),
-    ("inside if", workflow({"run": "if ! cargo test --test fake; then exit 1; fi"}), {"fake"}, False),
-    ("--bins", workflow({"run": "cargo test --workspace --lib --bins"}), set(), True),
-    ("composite action", {"runs": {"using": "composite", "steps": [{"run": "cargo test --test fake", "shell": "bash"}]}}, {"fake"}, False),
-    # Hermes's reproducer on #253: a mention in an echo passed the old text scan.
-    ("echo only", workflow({"run": "echo cargo test --test fake"}), set(), False),
-    ("echo with quotes", workflow({"run": 'echo "--test fake"'}), set(), False),
-    ("step name only", workflow({"name": "cargo test --test fake", "run": "true"}), set(), False),
-    ("comment only", workflow({"run": "# cargo test --test fake\ntrue"}), set(), False),
-    ("after --", workflow({"run": "cargo test -- --test fake"}), set(), False),
-    ("cargo build", workflow({"run": "cargo build --test fake"}), set(), False),
-    ("bins after --", workflow({"run": "cargo test -- --bins"}), set(), False),
-    ("step if: false", workflow({"if": False, "run": "cargo test --test fake"}), set(), False),
-    ("step if: ${{ false }}", workflow({"if": "${{ false }}", "run": "cargo test --test fake"}), set(), False),
-    ("job if: false", workflow({"run": "cargo test --test fake"}, job_if="false"), set(), False),
-    ("unbalanced quote", workflow({"run": "cargo test --test fake 'oops"}), set(), False),
+    ("plain cargo test", run("cargo test -p ant-core --test fake"), {"fake": {"plain"}}, False),
+    ("--test=name form", run("cargo test --test=fake"), {"fake": {"plain"}}, False),
+    ("toolchain and env prefix", run("RUST_LOG=off cargo +stable test --release --test fake"), {"fake": {"plain"}}, False),
+    ("several targets", run("cargo test --test a --test b"), {"a": {"plain"}, "b": {"plain"}}, False),
+    ("line continuation", run("cargo test \\\n  --test fake \\\n  -- --test-threads=1"), {"fake": {"plain"}}, False),
+    ("harness flags", run("cargo test --test fake -- --ignored --nocapture"), {"fake": {"ignored"}}, False),
+    ("--include-ignored", run("cargo test --test fake -- --include-ignored"), {"fake": {"all"}}, False),
+    ("--bins", run("cargo test --workspace --lib --bins"), {}, True),
+    ("shell: bash", run("cargo test --test fake", shell="bash"), {"fake": {"plain"}}, False),
+    ("composite action", {"runs": {"using": "composite", "steps": [{"run": "cargo test --test fake", "shell": "bash"}]}}, {"fake": {"plain"}}, False),
+    # Hermes round 1 on #253: a mention in an echo passed the first, text-scan version.
+    ("echo only", run("echo cargo test --test fake"), {}, False),
+    ("echo with quotes", run('echo "--test fake"'), {}, False),
+    ("step name only", workflow({"name": "cargo test --test fake", "run": "true"}), {}, False),
+    ("comment only", run("# cargo test --test fake\ntrue"), {}, False),
+    ("after --", run("cargo test -- --test fake"), {}, False),
+    ("cargo build", run("cargo build --test fake"), {}, False),
+    ("bins after --", run("cargo test -- --bins"), {}, False),
+    # Hermes round 2: quotes and heredocs spanning lines, and --no-run.
+    ("multi-line single quote", run("echo '\ncargo test --test fake\n'"), {}, False),
+    ("multi-line double quote", run('echo "\ncargo test --test fake\n"'), {}, False),
+    ("heredoc", run("cat <<EOF\ncargo test --test fake\nEOF"), {}, False),
+    ("--no-run", run("cargo test --test fake --no-run"), {}, False),
+    ("--bins --no-run", run("cargo test --bins --no-run"), {}, False),
+    # Other ways a mention can avoid running, all outside the one form counted.
+    ("second command", run("cd x && cargo test --test fake"), {}, False),
+    ("exit first", run("exit 0\ncargo test --test fake"), {}, False),
+    ("if false", run("if false; then cargo test --test fake; fi"), {}, False),
+    ("function never called", run("f() { cargo test --test fake; }"), {}, False),
+    ("command substitution", run("cargo test --test $(echo fake)"), {}, False),
+    ("quoted argument", run("cargo test --test 'fake'"), {}, False),
+    ("redirect", run("cargo test --test fake > /dev/null"), {}, False),
+    ("test filter", run("cargo test --test fake -- no_such_test"), {}, False),
+    ("--skip", run("cargo test --test fake -- --skip x"), {}, False),
+    ("--list", run("cargo test --test fake -- --list"), {}, False),
+    ("--exact", run("cargo test --test fake -- --exact x"), {}, False),
+    ("shell: python", run("cargo test --test fake", shell="python"), {}, False),
+    ("job defaults shell", workflow({"run": "cargo test --test fake"}, defaults={"run": {"shell": "python"}}), {}, False),
+    ("workflow defaults shell", {"defaults": {"run": {"shell": "python"}}, **run("cargo test --test fake")}, {}, False),
+    ("step if: false", run("cargo test --test fake", **{"if": False}), {}, False),
+    ("step if: ${{ false }}", run("cargo test --test fake", **{"if": "${{ false }}"}), {}, False),
+    ("job if: false", workflow({"run": "cargo test --test fake"}, **{"if": "false"}), {}, False),
+    ("step continue-on-error", run("cargo test --test fake", **{"continue-on-error": True}), {}, False),
+    ("job continue-on-error", workflow({"run": "cargo test --test fake"}, **{"continue-on-error": True}), {}, False),
+]
+
+# (source, runs `plain`/`ignored` select a test?, all_ignored?)
+SOURCES = [
+    ('#[tokio::test]\n#[ignore = "x"]\nasync fn a() {}\n', {"plain": False, "ignored": True}, True),
+    ("#[test]\n#[ignore]\nfn a() {}\n#[test]\nfn b() {}\n", {"plain": True, "ignored": True}, False),
+    ("#[test]\nfn a() {}\n", {"plain": True, "ignored": False}, False),
+    ("#[test_case(1)]\nfn a() {}\n", {"plain": False, "ignored": False}, False),
+    ("fn helper() {}\n", {"plain": False, "ignored": False}, False),
 ]
 
 
@@ -244,19 +322,13 @@ def self_test() -> int:
         got_targets, got_bins = coverage([doc])
         if (got_targets, got_bins) != (want_targets, want_bins):
             failures += 1
-            print(f"FAIL {name}: got {sorted(got_targets)} bins={got_bins}, "
-                  f"want {sorted(want_targets)} bins={want_bins}")
-    ignore_cases = [
-        ('#[tokio::test]\n#[ignore = "x"]\nasync fn a() {}\n', True),
-        ("#[test]\n#[ignore]\nfn a() {}\n#[test]\nfn b() {}\n", False),
-        ("#[test_case(1)]\nfn a() {}\n", False),
-        ("fn helper() {}\n", False),
-    ]
-    for source, want in ignore_cases:
-        if all_ignored(source) != want:
+            print(f"FAIL {name}: got {got_targets} bins={got_bins}, want {want_targets} bins={want_bins}")
+    for source, want_selects, want_all_ignored in SOURCES:
+        got = {mode: selects_a_test({mode}, source) for mode in want_selects}
+        if got != want_selects or all_ignored(source) != want_all_ignored:
             failures += 1
-            print(f"FAIL all_ignored({source!r}): want {want}")
-    total = len(FIXTURES) + len(ignore_cases)
+            print(f"FAIL source {source!r}: selects {got}, all_ignored {all_ignored(source)}")
+    total = len(FIXTURES) + len(SOURCES)
     print(f"{total - failures}/{total} fixtures pass")
     return 1 if failures else 0
 
