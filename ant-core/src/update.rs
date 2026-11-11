@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::channel::version_matches_channel;
 use crate::error::{Error, Result};
 use crate::install::{self, InstallMethod};
-use crate::node::binary::{extract_tar_gz, extract_zip, ProgressReporter};
+use crate::node::binary::{extract_tar_gz, extract_zip, output_retrying_busy, ProgressReporter};
 use crate::node::types::UpgradeChannel;
 
 const GITHUB_REPO: &str = "WithAutonomi/ant-client";
@@ -527,7 +527,7 @@ async fn extract_version(binary_path: &Path) -> Result<String> {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd.output().await.map_err(|e| {
+    let output = output_retrying_busy(&mut cmd).await.map_err(|e| {
         Error::UpdateFailed(format!(
             "failed to run {} --version: {e}",
             binary_path.display()
