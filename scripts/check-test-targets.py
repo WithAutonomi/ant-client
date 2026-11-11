@@ -18,6 +18,10 @@ any `--`. A target named only in a step name, a comment, an `echo`, a
 does not count. Anything the parser doesn't understand counts as not run, so
 the check errs towards failing.
 
+A target that no CI can run yet goes in NOT_RUN with the reason. Every test in
+it must be #[ignore]d, and it must not also be run by a workflow, so the entry
+has to go when the reason does.
+
 Usage:
   check-test-targets.py [extra-target ...]   check the workflows; CI passes a
                                              made-up target to prove it fails
@@ -39,6 +43,12 @@ except ImportError:
     sys.exit("check-test-targets.py needs PyYAML: pip install pyyaml")
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# Test targets no workflow runs yet, each with the reason.
+NOT_RUN = {
+    "e2e_chunk_admission": "needs the enforcing node from WithAutonomi/ant-node#286, "
+    "which isn't released (#254)",
+}
 
 # Words that can come before the command itself on a shell line.
 PREFIX_WORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "time", "{"}
@@ -136,6 +146,16 @@ def coverage(docs: list[object]) -> tuple[set[str], bool]:
     return targets, bins
 
 
+TEST_ATTR = re.compile(r"^\s*#\[(tokio::)?test\b", re.M)
+IGNORE_ATTR = re.compile(r"^\s*#\[ignore\b", re.M)
+
+
+def all_ignored(source: str) -> bool:
+    """True when a test file has tests and an #[ignore] for each of them."""
+    tests = len(TEST_ATTR.findall(source))
+    return tests > 0 and len(IGNORE_ATTR.findall(source)) == tests
+
+
 def load_docs() -> list[object]:
     paths = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
     paths += sorted((ROOT / ".github" / "workflows").glob("*.yaml"))
@@ -143,7 +163,7 @@ def load_docs() -> list[object]:
     return [yaml.safe_load(p.read_text(encoding="utf-8")) for p in paths]
 
 
-def cargo_targets() -> tuple[list[str], list[str]]:
+def cargo_targets() -> tuple[dict[str, str], list[str]]:
     out = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
         cwd=ROOT,
@@ -151,28 +171,37 @@ def cargo_targets() -> tuple[list[str], list[str]]:
         capture_output=True,
         text=True,
     ).stdout
-    tests, bins = [], []
+    tests, bins = {}, []
     for package in json.loads(out)["packages"]:
         for target in package["targets"]:
             if "test" in target["kind"]:
-                tests.append(target["name"])
+                tests[target["name"]] = target["src_path"]
             if "bin" in target["kind"]:
                 bins.append(target["name"])
-    return sorted(tests), sorted(bins)
+    return dict(sorted(tests.items())), sorted(bins)
 
 
 def check(extra: list[str]) -> int:
     tests, bin_targets = cargo_targets()
     run, bins_run = coverage(load_docs())
-    missing = [t for t in tests + extra if t not in run]
+    missing = [t for t in list(tests) + extra if t not in run and t not in NOT_RUN]
     if bin_targets and not bins_run:
         missing.append(f"(bin targets {' '.join(bin_targets)}: no cargo test passes --bins)")
+    for name in NOT_RUN:
+        if name not in tests:
+            missing.append(f"({name} is in NOT_RUN, but Cargo has no such target)")
+        elif name in run:
+            missing.append(f"({name} is in NOT_RUN, but a workflow runs it: remove it from NOT_RUN)")
+        elif not all_ignored(Path(tests[name]).read_text(encoding="utf-8")):
+            missing.append(f"({name} is in NOT_RUN, but not all of its tests are #[ignore]d)")
     print(f"test targets: {' '.join(tests)}")
     print(f"bin targets: {' '.join(bin_targets)}")
+    for name, reason in NOT_RUN.items():
+        print(f"not run yet: {name}: {reason}")
     if missing:
         print(f"::error::not run by any workflow: {' '.join(missing)}")
         return 1
-    print("every test target is run by a workflow")
+    print("every test target is run by a workflow or listed in NOT_RUN with a reason")
     return 0
 
 
@@ -217,7 +246,18 @@ def self_test() -> int:
             failures += 1
             print(f"FAIL {name}: got {sorted(got_targets)} bins={got_bins}, "
                   f"want {sorted(want_targets)} bins={want_bins}")
-    print(f"{len(FIXTURES) - failures}/{len(FIXTURES)} fixtures pass")
+    ignore_cases = [
+        ('#[tokio::test]\n#[ignore = "x"]\nasync fn a() {}\n', True),
+        ("#[test]\n#[ignore]\nfn a() {}\n#[test]\nfn b() {}\n", False),
+        ("#[test_case(1)]\nfn a() {}\n", False),
+        ("fn helper() {}\n", False),
+    ]
+    for source, want in ignore_cases:
+        if all_ignored(source) != want:
+            failures += 1
+            print(f"FAIL all_ignored({source!r}): want {want}")
+    total = len(FIXTURES) + len(ignore_cases)
+    print(f"{total - failures}/{total} fixtures pass")
     return 1 if failures else 0
 
 
