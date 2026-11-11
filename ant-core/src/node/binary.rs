@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 
@@ -511,7 +512,7 @@ pub(crate) async fn extract_version(binary_path: &Path) -> Result<String> {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd.output().await.map_err(|e| {
+    let output = output_retrying_busy(&mut cmd).await.map_err(|e| {
         Error::BinaryResolution(format!(
             "failed to run {} --version: {e}",
             binary_path.display()
@@ -535,6 +536,29 @@ pub(crate) async fn extract_version(binary_path: &Path) -> Result<String> {
         .to_string();
 
     Ok(version)
+}
+
+/// Runs `cmd` to completion like `Command::output`, retrying while Linux reports
+/// the executable as busy.
+///
+/// Running a file fails with ETXTBSY while any process holds it open for writing.
+/// A binary written moments ago can still be held that way by a child that
+/// another thread forked during the write, until that child execs. The window
+/// is short, so retry for up to about a second (V2-1915).
+pub(crate) async fn output_retrying_busy(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<std::process::Output> {
+    const ATTEMPTS: u32 = 50;
+    let mut attempt = 1;
+    loop {
+        match cmd.output().await {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < ATTEMPTS => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Returns the platform-specific archive asset name.
@@ -580,6 +604,43 @@ pub fn binary_install_dir() -> crate::error::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An executable script at `dir/fake-antnode` that prints a version.
+    #[cfg(target_os = "linux")]
+    fn write_version_script(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-antnode");
+        std::fs::write(&path, "#!/bin/sh\necho \"antnode 1.2.3\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    // Holding the script open for writing makes Linux refuse to run it with
+    // ETXTBSY, which is what a write descriptor leaked into another thread's
+    // forked child does (V2-1915).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn extract_version_waits_out_a_busy_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_version_script(dir.path());
+        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(writer);
+        });
+        assert_eq!(extract_version(&path).await.unwrap(), "1.2.3");
+        release.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn extract_version_gives_up_on_an_executable_that_stays_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_version_script(dir.path());
+        let _writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let err = extract_version(&path).await.unwrap_err().to_string();
+        assert!(err.contains("Text file busy"), "{err}");
+    }
 
     #[tokio::test]
     async fn local_path_not_found() {
