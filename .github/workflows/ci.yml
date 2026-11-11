@@ -36,12 +36,19 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python -m pip install pyyaml==6.0.3
+      - name: Check the checker's command parser
+        run: python scripts/check-test-targets.py --self-test
       - name: Check that CI runs every test target
-        run: bash scripts/check-test-targets.sh
+        run: python scripts/check-test-targets.py
       - name: Check that the check fails on a target nothing runs
         run: |
-          if bash scripts/check-test-targets.sh not_a_real_target; then
-            echo "::error::check-test-targets.sh passed with a target no workflow runs"
+          if python scripts/check-test-targets.py not_a_real_target; then
+            echo "::error::check-test-targets.py passed with a target no workflow runs"
             exit 1
           fi
 
