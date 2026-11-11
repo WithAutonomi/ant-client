@@ -203,6 +203,8 @@ jobs:
       - name: Run unit tests
         # --bins runs the tests inside the `ant` binary (ant-cli has no lib).
         run: cargo test --workspace --lib --bins
+      - name: Run CLI chunk upload rejection tests
+        run: cargo test --locked -p ant-cli --test chunk_upload_rejection
       - name: Run doc tests
         run: cargo test --workspace --doc
       - name: Run DataMap file and log forwarding integration tests
