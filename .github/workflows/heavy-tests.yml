@@ -1,0 +1,62 @@
+name: Heavy tests
+
+# The 1, 4 and 8 GB file round trips and the upload cost comparison, built with
+# --release. Debug builds starve their in-process testnet, which then fails with
+# InsufficientPeers, so these tests are #[ignore]d in PR CI (V2-1866). They run
+# weekly, on demand, and on any PR that changes them.
+#
+# Peak temporary disk measured on a 4-core host: 6 GB (1 GB test, 110 s),
+# 25 GB (4 GB test, 440 s) and 69 GB (e2e_upload_costs, 1,109 s: one testnet
+# keeps every upload's chunks). The 8 GB test should be about 50 GB. After the
+# free-disk step an ubuntu-latest runner has about 100 GB.
+#
+# To run them by hand:
+#   cargo test --release -p ant-core --test e2e_huge_file -- --ignored --test-threads=1
+#   cargo test --release -p ant-core --test e2e_upload_costs -- --ignored --nocapture
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC
+  workflow_dispatch:
+  pull_request:
+    branches: [main, "rc-*"]
+    paths:
+      - .github/workflows/heavy-tests.yml
+      - ant-core/tests/e2e_huge_file.rs
+      - ant-core/tests/e2e_upload_costs.rs
+
+concurrency:
+  group: heavy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  RUST_LOG: "off"
+
+jobs:
+  heavy:
+    name: Heavy E2E (release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        # The tests write the file, its encrypted chunks on every node that
+        # stores them, and the download, on top of a release build.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/install-foundry
+      - name: Large-file round trips (1, 4 and 8 GB)
+        run: cargo test --release -p ant-core --test e2e_huge_file -- --ignored --test-threads=1
+      - name: Disk after the large-file tests
+        if: always()
+        run: df -h /
+      - name: Upload cost comparison
+        run: cargo test --release -p ant-core --test e2e_upload_costs -- --ignored --nocapture
+      - name: Disk left
+        if: always()
+        run: df -h /

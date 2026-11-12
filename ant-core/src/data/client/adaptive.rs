@@ -1364,7 +1364,7 @@ impl Drop for ObserveGuard<'_> {
 /// (caller cancellation, `buffer_unordered` fail-fast), no outcome
 /// is recorded — this is intentional, see the guard's docs.
 ///
-/// ```ignore
+/// ```text
 /// let res = observe_op(&controller.store, || async { do_put().await }, classify_put_err).await;
 /// ```
 pub async fn observe_op<T, E, F, Fut, C>(limiter: &Limiter, op: F, classify: C) -> Result<T, E>

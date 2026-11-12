@@ -1,0 +1,40 @@
+name: Install Foundry
+description: >-
+  Install a pinned Foundry release (anvil, forge, cast, chisel) into
+  /usr/local/bin from the GitHub Releases CDN.
+
+# foundry-rs/foundry-toolchain calls foundryup, which curls api.github.com
+# unauthenticated to resolve the nightly tag. macOS runners on shared egress
+# IPs hit the 60/h anonymous rate limit and the install 403s. Setting
+# GITHUB_TOKEN does not help because foundryup ignores it. Instead, pull the
+# pinned release tarball straight from the Releases CDN (no API call, no rate
+# limit).
+
+inputs:
+  version:
+    description: Foundry release tag.
+    default: v1.7.1
+
+runs:
+  using: composite
+  steps:
+    - name: Install Foundry (direct release download)
+      shell: bash
+      env:
+        FOUNDRY_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        arch="$(uname -m)"
+        case "$os-$arch" in
+          linux-x86_64)  asset="foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" ;;
+          darwin-arm64)  asset="foundry_${FOUNDRY_VERSION}_darwin_arm64.tar.gz" ;;
+          darwin-x86_64) asset="foundry_${FOUNDRY_VERSION}_darwin_amd64.tar.gz" ;;
+          *) echo "unsupported runner: $os-$arch"; exit 1 ;;
+        esac
+        url="https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/${asset}"
+        echo "downloading $url"
+        curl -sSL --retry 5 --retry-delay 5 "$url" -o /tmp/foundry.tar.gz
+        sudo tar -xzf /tmp/foundry.tar.gz -C /usr/local/bin anvil forge cast chisel
+        anvil --version
+        forge --version
