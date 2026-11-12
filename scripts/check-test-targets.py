@@ -25,11 +25,16 @@ understands, and anything else counts as not run.
   `--show-output` and `--test-threads=<n>` are allowed. A filter, `--skip`,
   `--exact` or `--list` makes the step not count.
 - The run must select a test: a plain run needs a test without #[ignore] in
-  the target's file, an `--ignored` run needs an #[ignore]d one.
+  the target, an `--ignored` run needs an #[ignore]d one. Tests are counted
+  per item, as libtest collects them: comments and string literals are
+  skipped, a #[test] inside a function body is not a test, and a test under
+  a #[cfg] (on itself, a module or the file) or a #[cfg_attr] is not counted,
+  because it may not be compiled.
 
-A target that no CI can run yet goes in NOT_RUN with the reason. Every test in
-it must be #[ignore]d, and no workflow may run it, so the entry has to go when
-the reason does.
+A target that no CI can run yet goes in NOT_RUN with the reason. It must be
+certain that every test in it is #[ignore]d (no cfg-gated tests, cfg_attr,
+other test macros, item-level macro calls or missing `mod` files), and no
+workflow may run it, so the entry has to go when the reason does.
 
 Usage:
   check-test-targets.py [extra-target ...]   check the workflows; CI passes a
@@ -40,9 +45,12 @@ Usage:
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 try:
@@ -62,8 +70,12 @@ PLAIN_COMMAND = re.compile(r"[A-Za-z0-9_\-=.,/:+@% \t]+")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 HARNESS_FLAGS = {"--ignored", "--include-ignored", "--nocapture", "--show-output"}
 TEST_THREADS = re.compile(r"--test-threads=[0-9]+")
-TEST_ATTR = re.compile(r"^\s*#\[(tokio::)?test\b", re.M)
-IGNORE_ATTR = re.compile(r"^\s*#\[ignore\b", re.M)
+TEST_ATTRS = {"test", "tokio::test"}
+ATTR_PATH = re.compile(r"\s*([A-Za-z_][\w:]*)")
+RAW_STRING = re.compile(r'b?r(#*)"')
+CHAR_LITERAL = re.compile(r"'(?:\\[^']*|[^\\'])'")
+MOD_HEADER = re.compile(r"\bmod\s+([A-Za-z_]\w*)\s*$")
+MACRO_ITEM = re.compile(r"[A-Za-z_][\w:]*\s*!\s*(?:[A-Za-z_]\w*\s*)?(?:[(\[{]|$)")
 
 
 def is_false(value: object) -> bool:
@@ -177,21 +189,165 @@ def coverage(docs: list[object]) -> tuple[dict[str, set[str]], bool]:
     return targets, bins
 
 
-def selects_a_test(modes: set[str], source: str) -> bool:
-    """True when one of the run modes selects at least one test in the source."""
-    tests = len(TEST_ATTR.findall(source))
-    ignored = len(IGNORE_ATTR.findall(source))
+@dataclass
+class TestSet:
+    """The tests of a target that are sure to be compiled, split by #[ignore].
+
+    `uncertain` is set when the target may have tests not counted here: a
+    test under a `#[cfg]`, a `#[cfg_attr]`, an attribute that looks like
+    another test macro, an item-level macro call, or a `mod x;` whose file
+    can't be found. Such tests count toward neither number.
+    """
+
+    plain: int = 0
+    ignored: int = 0
+    uncertain: bool = False
+
+
+def strip_rust(src: str) -> str:
+    """Blank out comments and the contents of string and char literals."""
+    out, i, n = [], 0, len(src)
+    while i < n:
+        if src.startswith("//", i):
+            end = src.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        if src.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if src.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif src.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+        prev = src[i - 1] if i else " "
+        raw = RAW_STRING.match(src, i)
+        if raw and not (prev.isalnum() or prev == "_"):
+            end = src.find('"' + raw.group(1), raw.end())
+            i = n if end < 0 else end + 1 + len(raw.group(1))
+            out.append('""')
+            continue
+        if src[i] == '"':
+            i += 1
+            while i < n and src[i] != '"':
+                i += 2 if src[i] == "\\" else 1
+            i += 1
+            out.append('""')
+            continue
+        char = CHAR_LITERAL.match(src, i) if src[i] == "'" else None
+        if char:
+            i = char.end()
+            out.append("' '")
+            continue
+        out.append(src[i])
+        i += 1
+    return "".join(out)
+
+
+def attr_end(s: str, i: int) -> int:
+    """Index just past the `]` that closes the `[` at s[i]."""
+    depth = 0
+    for j in range(i, len(s)):
+        depth += {"[": 1, "]": -1}.get(s[j], 0)
+        if depth == 0:
+            return j + 1
+    return len(s)
+
+
+def attr_path(attr: str) -> str:
+    match = ATTR_PATH.match(attr)
+    return match.group(1) if match else ""
+
+
+def scan_tests(path: Path, crate_root: bool = True, gated: bool = False) -> TestSet:
+    """Count the tests libtest would collect from a source file and its `mod x;` files.
+
+    Only items directly in a module are tests; a #[test] inside a function
+    body is not collected. A test under a #[cfg] (on itself, an enclosing
+    module or the file) is left out, and makes the set uncertain.
+    """
+    found = TestSet()
+    try:
+        s = strip_rust(path.read_text(encoding="utf-8"))
+    except OSError:
+        found.uncertain = True
+        return found
+    child_dir = path.parent if crate_root or path.name == "mod.rs" else path.parent / path.stem
+    # One frame per open brace: (is a module body, is under a #[cfg]).
+    stack = [(True, gated)]
+    pending: list[str] = []
+    start = i = 0
+    while i < len(s):
+        in_mod, mod_gated = stack[-1]
+        if s.startswith("#![", i):
+            j = attr_end(s, i + 2)
+            if in_mod and attr_path(s[i + 3 : j - 1]) in ("cfg", "cfg_attr"):
+                stack[-1] = (True, True)
+            i = start = j
+            continue
+        if s.startswith("#[", i):
+            j = attr_end(s, i + 1)
+            if in_mod:
+                pending.append(attr_path(s[i + 2 : j - 1]))
+            i = start = j
+            continue
+        c = s[i]
+        if c in "{;":
+            header = s[start:i]
+            item_gated = mod_gated or "cfg" in pending
+            if in_mod:
+                if "cfg_attr" in pending or MACRO_ITEM.search(header):
+                    found.uncertain = True
+                if any("test" in p and p not in TEST_ATTRS for p in pending):
+                    found.uncertain = True
+                if any(p in TEST_ATTRS for p in pending):
+                    if item_gated or "cfg_attr" in pending:
+                        found.uncertain = True
+                    elif "ignore" in pending:
+                        found.ignored += 1
+                    else:
+                        found.plain += 1
+                module = MOD_HEADER.search(header)
+                if c == ";" and module:
+                    if len(stack) > 1 or "path" in pending:
+                        found.uncertain = True
+                    else:
+                        name = module.group(1)
+                        file = child_dir / f"{name}.rs"
+                        if not file.exists():
+                            file = child_dir / name / "mod.rs"
+                        sub = scan_tests(file, crate_root=False, gated=item_gated)
+                        found.plain += sub.plain
+                        found.ignored += sub.ignored
+                        found.uncertain |= sub.uncertain
+            if c == "{":
+                stack.append((in_mod and bool(MOD_HEADER.search(header)), item_gated))
+            pending = []
+            start = i + 1
+        elif c == "}":
+            if len(stack) > 1:
+                stack.pop()
+            pending = []
+            start = i + 1
+        i += 1
+    return found
+
+
+def selects_a_test(modes: set[str], tests: TestSet) -> bool:
+    """True when one of the run modes is sure to select at least one test."""
     return (
-        ("all" in modes and tests > 0)
-        or ("plain" in modes and tests > ignored)
-        or ("ignored" in modes and ignored > 0)
+        ("all" in modes and tests.plain + tests.ignored > 0)
+        or ("plain" in modes and tests.plain > 0)
+        or ("ignored" in modes and tests.ignored > 0)
     )
 
 
-def all_ignored(source: str) -> bool:
-    """True when a test file has tests and an #[ignore] for each of them."""
-    tests = len(TEST_ATTR.findall(source))
-    return tests > 0 and len(IGNORE_ATTR.findall(source)) == tests
+def all_ignored(tests: TestSet) -> bool:
+    """True when a target surely has tests, and every one of them is #[ignore]d."""
+    return not tests.uncertain and tests.ignored > 0 and tests.plain == 0
 
 
 def load_docs() -> list[object]:
@@ -228,7 +384,7 @@ def check(extra: list[str]) -> int:
             continue
         if name not in run:
             problems.append(name)
-        elif name in tests and not selects_a_test(run[name], Path(tests[name]).read_text(encoding="utf-8")):
+        elif name in tests and not selects_a_test(run[name], scan_tests(Path(tests[name]))):
             problems.append(f"({name}: every run of it selects no tests)")
     if bin_targets and not bins_run:
         problems.append(f"(bin targets {' '.join(bin_targets)}: no cargo test passes --bins)")
@@ -237,8 +393,8 @@ def check(extra: list[str]) -> int:
             problems.append(f"({name} is in NOT_RUN, but Cargo has no such target)")
         elif name in run:
             problems.append(f"({name} is in NOT_RUN, but a workflow runs it: remove it from NOT_RUN)")
-        elif not all_ignored(Path(tests[name]).read_text(encoding="utf-8")):
-            problems.append(f"({name} is in NOT_RUN, but not all of its tests are #[ignore]d)")
+        elif not all_ignored(scan_tests(Path(tests[name]))):
+            problems.append(f"({name} is in NOT_RUN, but it can't be shown that all of its tests are #[ignore]d)")
     print(f"test targets: {' '.join(tests)}")
     print(f"bin targets: {' '.join(bin_targets)}")
     for name, reason in NOT_RUN.items():
@@ -306,14 +462,70 @@ FIXTURES = [
     ("job continue-on-error", workflow({"run": "cargo test --test fake"}, **{"continue-on-error": True}), {}, False),
 ]
 
-# (source, runs `plain`/`ignored` select a test?, all_ignored?)
+# (what the fixture shows, files with the target root at t.rs, plain and ignored
+# runs select a test?, all_ignored?, compiles without dependencies?)
 SOURCES = [
-    ('#[tokio::test]\n#[ignore = "x"]\nasync fn a() {}\n', {"plain": False, "ignored": True}, True),
-    ("#[test]\n#[ignore]\nfn a() {}\n#[test]\nfn b() {}\n", {"plain": True, "ignored": True}, False),
-    ("#[test]\nfn a() {}\n", {"plain": True, "ignored": False}, False),
-    ("#[test_case(1)]\nfn a() {}\n", {"plain": False, "ignored": False}, False),
-    ("fn helper() {}\n", {"plain": False, "ignored": False}, False),
+    ("tokio test, ignored", {"t.rs": '#[tokio::test]\n#[ignore = "x"]\nasync fn a() {}\n'}, (False, True), True, False),
+    ("one ignored, one plain", {"t.rs": "#[test]\n#[ignore]\nfn a() {}\n#[test]\nfn b() {}\n"}, (True, True), False, True),
+    ("one plain", {"t.rs": "#[test]\nfn a() {}\n"}, (True, False), False, True),
+    ("ignored and should_panic", {"t.rs": "#[test]\n#[ignore]\n#[should_panic]\nfn a() {}\n"}, (False, True), True, True),
+    ("other test macro", {"t.rs": "#[test_case(1)]\nfn a() {}\n"}, (False, False), False, False),
+    ("no tests", {"t.rs": "fn helper() {}\n"}, (False, False), False, True),
+    # Hermes round 3 on #253: file-wide counts ignored #[cfg] and which item an #[ignore] is on.
+    ("cfg-removed test", {"t.rs": "#[cfg(any())]\n#[test]\nfn a() {}\n"}, (False, False), False, True),
+    ("live test, cfg-removed ignore", {"t.rs": "#[test]\nfn a() {}\n#[cfg(any())]\n#[ignore]\nfn b() {}\n"}, (True, False), False, True),
+    ("live test, cfg-removed ignored test", {"t.rs": "#[test]\nfn a() {}\n#[cfg(any())]\n#[test]\n#[ignore]\nfn b() {}\n"}, (True, False), False, True),
+    ("ignored test, cfg-gated plain test", {"t.rs": "#[test]\n#[ignore]\nfn a() {}\n#[cfg(unix)]\n#[test]\nfn b() {}\n"}, (False, True), False, True),
+    ("ignore on a helper", {"t.rs": "#[test]\nfn a() {}\n#[ignore]\nfn b() {}\n"}, (True, False), False, True),
+    ("cfg-removed module", {"t.rs": "#[cfg(any())]\nmod m {\n    #[test]\n    fn a() {}\n}\n"}, (False, False), False, True),
+    ("cfg-removed file", {"t.rs": "#![cfg(any())]\n#[test]\nfn a() {}\n"}, (False, False), False, True),
+    ("cfg_attr ignore", {"t.rs": "#[test]\n#[cfg_attr(any(), ignore)]\nfn a() {}\n"}, (False, False), False, True),
+    ("test in an inline module", {"t.rs": "mod m {\n    #[test]\n    fn a() {}\n}\n"}, (True, False), False, True),
+    ("test inside a function body", {"t.rs": "fn outer() {\n    #[test]\n    fn a() {}\n}\n"}, (False, False), False, True),
+    ("test in a block comment", {"t.rs": "/*\n#[test]\nfn a() {}\n*/\n"}, (False, False), False, True),
+    ("test in a string", {"t.rs": 'const S: &str = "\n#[test]\nfn a() {}\n";\n'}, (False, False), False, True),
+    ("test in a raw string", {"t.rs": 'const S: &str = r#"\n#[test]\nfn a() {}\n"#;\n'}, (False, False), False, True),
+    ("brace in a char literal", {"t.rs": "const C: char = '{';\n#[test]\nfn a() {}\n"}, (True, False), False, True),
+    (
+        "test made by a macro",
+        {"t.rs": "macro_rules! t {\n    () => {\n        #[test]\n        fn a() {}\n    };\n}\nt!();\n#[test]\n#[ignore]\nfn b() {}\n"},
+        (False, True),
+        False,
+        True,
+    ),
+    (
+        "plain test in a mod file",
+        {"t.rs": "mod support;\n#[test]\n#[ignore]\nfn a() {}\n", "support/mod.rs": "#[test]\nfn b() {}\n"},
+        (True, True),
+        False,
+        True,
+    ),
+    (
+        "helpers in a mod file",
+        {"t.rs": "mod support;\n#[test]\n#[ignore]\nfn a() {}\n", "support.rs": "pub fn helper() {}\n"},
+        (False, True),
+        True,
+        True,
+    ),
+    ("missing mod file", {"t.rs": "#[test]\n#[ignore]\nfn a() {}\nmod gone;\n"}, (False, True), False, False),
 ]
+
+
+def rustc_counts(root: Path) -> tuple[int, int]:
+    """(plain, ignored) tests that rustc compiles into the test harness for root."""
+    exe = root.with_suffix(".exe" if os.name == "nt" else "")
+    subprocess.run(
+        ["rustc", "--edition", "2021", "--test", "-A", "warnings", "-o", str(exe), str(root)],
+        check=True,
+        capture_output=True,
+    )
+
+    def count(*args: str) -> int:
+        out = subprocess.run([str(exe), "--list", *args], check=True, capture_output=True, text=True).stdout
+        return sum(line.endswith(": test") for line in out.splitlines())
+
+    ignored = count("--ignored")
+    return count() - ignored, ignored
 
 
 def self_test() -> int:
@@ -323,13 +535,28 @@ def self_test() -> int:
         if (got_targets, got_bins) != (want_targets, want_bins):
             failures += 1
             print(f"FAIL {name}: got {got_targets} bins={got_bins}, want {want_targets} bins={want_bins}")
-    for source, want_selects, want_all_ignored in SOURCES:
-        got = {mode: selects_a_test({mode}, source) for mode in want_selects}
-        if got != want_selects or all_ignored(source) != want_all_ignored:
-            failures += 1
-            print(f"FAIL source {source!r}: selects {got}, all_ignored {all_ignored(source)}")
+    with tempfile.TemporaryDirectory() as tmp:
+        for n, (name, files, want_selects, want_all_ignored, compiles) in enumerate(SOURCES):
+            root = Path(tmp) / str(n)
+            for rel, text in files.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text, encoding="utf-8")
+            tests = scan_tests(root / "t.rs")
+            got = (selects_a_test({"plain"}, tests), selects_a_test({"ignored"}, tests))
+            if got != want_selects or all_ignored(tests) != want_all_ignored:
+                failures += 1
+                print(f"FAIL source {name}: selects {got}, all_ignored {all_ignored(tests)}, counted {tests}")
+                continue
+            if not compiles:
+                continue
+            # The count must never claim more than rustc builds, and an all-ignored
+            # verdict must mean rustc builds no plain test.
+            plain, ignored = rustc_counts(root / "t.rs")
+            if tests.plain > plain or tests.ignored > ignored or (all_ignored(tests) and plain):
+                failures += 1
+                print(f"FAIL source {name}: counted {tests}, rustc builds {plain} plain and {ignored} ignored")
     total = len(FIXTURES) + len(SOURCES)
-    print(f"{total - failures}/{total} fixtures pass")
+    print(f"{total - failures}/{total} fixtures pass (sources checked against rustc --test)")
     return 1 if failures else 0
 
 
