@@ -8,10 +8,13 @@
 //! history under the data directory, so `ant manifest list` can show it and
 //! `ant manifest download <ID>` can fetch it again.
 
+use std::fs::Metadata;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use ant_core::data::{
     apply_compaction, data_map_address, default_history_dir, embeddable_data_map, extract_manifest,
@@ -681,8 +684,8 @@ struct DownloadRoot {
 /// directory, and recorded in `records` until the download finishes. The
 /// sender chooses that name, so it never picks a hidden directory or one
 /// that already exists, unless an unfinished run of this same download made
-/// it; a manifest without a name needs `--output`. Making the directory is
-/// the check, so nothing can appear there in between.
+/// that very directory; a manifest without a name needs `--output`. Making
+/// the directory is the check, so nothing can appear there in between.
 fn default_download_root(
     manifest: &Manifest,
     parent: &Path,
@@ -733,13 +736,56 @@ fn default_download_root(
 }
 
 /// The record marking `root` as the unfinished default download of
-/// `manifest`, named after both, so no other download or directory matches.
+/// `manifest`, named after the manifest, the path and the directory now at
+/// that path, so no other download matches, and neither does another
+/// directory that has since taken the path.
 fn download_record(records: &Path, manifest: &Manifest, root: &Path) -> anyhow::Result<PathBuf> {
+    let identity = directory_identity(root)?;
     let root = std::fs::canonicalize(root).or_else(|_| std::path::absolute(root))?;
     let mut key = Sha256::new();
     key.update(manifest.encode()?);
     key.update(root.as_os_str().as_encoded_bytes());
+    key.update(identity);
     Ok(records.join(hex::encode(key.finalize())))
+}
+
+/// What tells the directory at `root` from any other that later takes its
+/// path: when it was made, where the filesystem records that, and its file
+/// identity on Unix. A link to a directory is not one.
+fn directory_identity(root: &Path) -> io::Result<String> {
+    let metadata = std::fs::symlink_metadata(root)?;
+    if !metadata.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let created = metadata
+        .created()
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .map(|since_epoch| since_epoch.as_nanos());
+    file_identity(&metadata, created)
+}
+
+/// The device and inode, which no other directory shares while this one
+/// exists, and the creation time, which tells it from a later directory
+/// given the same inode. A filesystem without creation times leaves only
+/// the first two.
+#[cfg(unix)]
+fn file_identity(metadata: &Metadata, created_nanos: Option<u128>) -> io::Result<String> {
+    Ok(format!(
+        "{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        created_nanos.unwrap_or_default()
+    ))
+}
+
+/// The creation time alone; without one, nothing identifies the directory
+/// and its download cannot be continued.
+#[cfg(not(unix))]
+fn file_identity(_metadata: &Metadata, created_nanos: Option<u128>) -> io::Result<String> {
+    created_nanos
+        .map(|nanos| nanos.to_string())
+        .ok_or_else(|| io::ErrorKind::Unsupported.into())
 }
 
 /// Record that `root` was just made for `manifest`'s download. The record
@@ -1410,6 +1456,46 @@ mod tests {
         }
         assert!(!parent.join(".ssh").exists());
         assert!(!parent.join(".config").exists());
+    }
+
+    /// The record of a download that stopped marks the directory that run
+    /// made, not whatever is at its path later: another directory there, or
+    /// a link to the first, is refused like any directory that exists.
+    #[test]
+    fn an_unfinished_download_continues_only_into_the_directory_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("Downloads");
+        let records = dir.path().join("records");
+        let manifest = Manifest::new(Some("pack".into()));
+        let made = default_download_root(&manifest, &parent, Some(&records)).unwrap();
+        let record = made.record.expect("the new directory is recorded");
+        let refused = || {
+            let error = default_download_root(&manifest, &parent, Some(&records))
+                .err()
+                .expect("a directory this download did not make is refused");
+            assert!(error.to_string().contains("already exists"), "{error}");
+        };
+
+        // Moved rather than removed, so the new directory cannot be given
+        // the first one's inode.
+        let moved = parent.join("moved");
+        std::fs::rename(&made.path, &moved).unwrap();
+        std::fs::create_dir(&made.path).unwrap();
+        refused();
+        std::fs::remove_dir(&made.path).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&moved, &made.path).unwrap();
+            refused();
+            std::fs::remove_file(&made.path).unwrap();
+        }
+
+        // Back at its path, the directory is continued into.
+        std::fs::rename(&moved, &made.path).unwrap();
+        let again = default_download_root(&manifest, &parent, Some(&records)).unwrap();
+        assert_eq!(again.path, made.path);
+        assert_eq!(again.record, Some(record));
     }
 
     #[test]

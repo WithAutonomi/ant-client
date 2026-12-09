@@ -560,9 +560,12 @@ directory, which may be any directory, existing or not. The CLI's messages never
 inside a suggested command. The selection is checked before the directory
 is made. A download that stops can be run again: the CLI
 records the directory it made under `<data dir>/downloads/`, keyed by a hash
-of the manifest and the directory's path, until every entry is in place, and
-a re-run of the same download continues into it. The sender cannot make that
-record, so it does not let a name pick an existing directory.
+of the manifest, the directory's path and the directory's identity (its
+creation time, and its device and inode on Unix), until every entry is in
+place, and a re-run of the same download continues into it. A directory that
+has since taken that path, or a link at it, is not the one recorded and is
+refused like any other that exists. The sender cannot make that record, so
+it does not let a name pick an existing directory.
 
 Before any network access, every effective name is re-validated against the
 portable path rules. Any violation rejects the manifest.
@@ -724,8 +727,9 @@ initial release.
 - Default output tests: without an explicit output, a download makes a new
   directory named after the manifest in the downloads directory, making
   that too if it is missing, and records it; the same download continues
-  into it, while another manifest of that name, or this one once its record
-  is gone, is refused; a hidden name, also behind a code point HFS+
+  into it, while another manifest of that name, this one once its record
+  is gone, or another directory or a link now at that path, is refused; a
+  hidden name, also behind a code point HFS+
   ignores, or no name is refused, making nothing.
 - Containment tests, run on Unix and macOS in CI: a pre-existing symlink at
   every depth inside the output root causes a per-entry failure and nothing
