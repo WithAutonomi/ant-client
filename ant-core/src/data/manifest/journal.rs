@@ -13,7 +13,7 @@
 //!
 //! The file is magic bytes, a version byte, and frames: each a little-endian
 //! `u32` length, the CRC-32 of the payload, and the payload. The first
-//! payload carries the manifest's name and torrent reference; every other
+//! payload carries the manifest's name, torrent reference and website; every other
 //! payload is one entry, msgpack-encoded as in a manifest. Reading stops at
 //! the first frame that is incomplete or fails its check, which is where a
 //! write was cut short. A later entry with the same effective name replaces
@@ -39,7 +39,9 @@ use super::history::{
     new_ids, no_free_id, record_path, record_upload, repair_names, RecordState, UploadRecord,
 };
 use super::output::unless_unflushable;
-use super::{Manifest, ManifestEntry, ManifestError, TorrentReference, MAX_MANIFEST_BYTES};
+use super::{
+    Manifest, ManifestEntry, ManifestError, TorrentReference, Website, MAX_MANIFEST_BYTES,
+};
 
 #[cfg(test)]
 use super::history::{list_uploads, load_upload};
@@ -73,6 +75,8 @@ struct JournalHeader {
     name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     torrent: Option<TorrentReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    website: Option<Website>,
 }
 
 /// A running build's journal, held open until the build ends.
@@ -86,9 +90,10 @@ pub(super) struct UploadJournal {
 }
 
 impl UploadJournal {
-    /// Start a journal in the history directory `dir` for a manifest with
-    /// this name and torrent reference, under an id made from `label`, or
-    /// from `name` when there is no label.
+    /// Start a journal in the history directory `dir` that records the
+    /// name, torrent reference and website of `manifest`, under an id made
+    /// from `label`, or from the manifest's name when there is no label.
+    /// The manifest's entries are not written; append them.
     ///
     /// Holding an id's journal is what claims the id: a record is only ever
     /// written by the holder of its journal. So a record found once the
@@ -97,11 +102,10 @@ impl UploadJournal {
     pub(super) fn create(
         dir: &Path,
         label: Option<&str>,
-        name: Option<&str>,
-        torrent: Option<&TorrentReference>,
+        manifest: &Manifest,
     ) -> Result<Self, ManifestError> {
         fs::create_dir_all(dir)?;
-        let mut ids = new_ids(label.or(name));
+        let mut ids = new_ids(label.or(manifest.name.as_deref()));
         while let Some(id) = ids.next() {
             let path = journal_path(dir, &id);
             let mut options = OpenOptions::new();
@@ -127,8 +131,9 @@ impl UploadJournal {
             }
             let mut journal = journal;
             let header = JournalHeader {
-                name: name.map(str::to_owned),
-                torrent: torrent.cloned(),
+                name: manifest.name.clone(),
+                torrent: manifest.torrent.clone(),
+                website: manifest.website.clone(),
             };
             return match journal.start(&header) {
                 Ok(()) => Ok(journal),
@@ -277,6 +282,7 @@ fn parse_journal(bytes: &[u8]) -> Result<Manifest, ManifestError> {
         None => JournalHeader {
             name: None,
             torrent: None,
+            website: None,
         },
     };
     let mut entries: Vec<ManifestEntry> = Vec::new();
@@ -300,6 +306,7 @@ fn parse_journal(bytes: &[u8]) -> Result<Manifest, ManifestError> {
     repair_names(Manifest {
         name: header.name,
         torrent: header.torrent,
+        website: header.website,
         entries,
     })
 }
@@ -364,7 +371,8 @@ mod tests {
     #[test]
     fn a_journal_is_an_unfinished_record_of_what_reached_the_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let mut journal = UploadJournal::create(dir.path(), None, Some("photos"), None).unwrap();
+        let mut journal =
+            UploadJournal::create(dir.path(), None, &Manifest::new(Some("photos".into()))).unwrap();
         let id = journal.id().to_string();
         journal.append(&entry("a.bin", 1)).unwrap();
         journal.append(&entry("b.bin", 2)).unwrap();
@@ -389,9 +397,31 @@ mod tests {
     }
 
     #[test]
+    fn a_journal_keeps_its_website_once_the_index_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = Manifest {
+            website: Some(Website::new("index.html")),
+            ..Manifest::new(Some("site".into()))
+        };
+        let mut journal = UploadJournal::create(dir.path(), None, &site).unwrap();
+        let id = journal.id().to_string();
+        journal.append(&entry("style.css", 1)).unwrap();
+
+        // Stopped before the index was uploaded: the files it has are kept,
+        // without a website nothing could open.
+        let partial = load_upload(dir.path(), &id).unwrap().unwrap();
+        assert_eq!(partial.manifest.website, None);
+        assert_eq!(partial.manifest.entries, vec![entry("style.css", 1)]);
+
+        journal.append(&entry("index.html", 2)).unwrap();
+        let complete = load_upload(dir.path(), &id).unwrap().unwrap();
+        assert_eq!(complete.manifest.website, site.website);
+    }
+
+    #[test]
     fn a_write_cut_short_keeps_every_entry_before_it() {
         let dir = tempfile::tempdir().unwrap();
-        let mut journal = UploadJournal::create(dir.path(), None, None, None).unwrap();
+        let mut journal = UploadJournal::create(dir.path(), None, &Manifest::default()).unwrap();
         let id = journal.id().to_string();
         journal.append(&entry("a.bin", 1)).unwrap();
         journal.append(&entry("b.bin", 2)).unwrap();
@@ -426,7 +456,7 @@ mod tests {
     #[test]
     fn a_journal_is_readable_by_its_owner_only() {
         let dir = tempfile::tempdir().unwrap();
-        let journal = UploadJournal::create(dir.path(), None, None, None).unwrap();
+        let journal = UploadJournal::create(dir.path(), None, &Manifest::default()).unwrap();
         let mode = fs::metadata(journal_path(dir.path(), journal.id()))
             .unwrap()
             .permissions()
@@ -437,12 +467,14 @@ mod tests {
     #[test]
     fn finishing_writes_the_record_and_removes_the_journal() {
         let dir = tempfile::tempdir().unwrap();
-        let mut journal = UploadJournal::create(dir.path(), None, Some("set"), None).unwrap();
+        let mut journal =
+            UploadJournal::create(dir.path(), None, &Manifest::new(Some("set".into()))).unwrap();
         let id = journal.id().to_string();
         journal.append(&entry("a.bin", 1)).unwrap();
         let manifest = Manifest {
             name: Some("set".into()),
             torrent: None,
+            website: None,
             entries: vec![entry("a.bin", 1)],
         };
         let record = journal.finish(&manifest).unwrap();
@@ -457,17 +489,20 @@ mod tests {
     #[test]
     fn journals_and_records_never_share_an_id() {
         let dir = tempfile::tempdir().unwrap();
-        let journal = UploadJournal::create(dir.path(), None, Some("same"), None).unwrap();
+        let journal =
+            UploadJournal::create(dir.path(), None, &Manifest::new(Some("same".into()))).unwrap();
         let manifest = Manifest {
             name: Some("same".into()),
             torrent: None,
+            website: None,
             entries: vec![entry("a.bin", 1)],
         };
         // A record made in the same second with the same label skips the
         // id the running build holds.
         let record = record_upload(dir.path(), &manifest, None).unwrap();
         assert_ne!(record.id, journal.id());
-        let other = UploadJournal::create(dir.path(), None, Some("same"), None).unwrap();
+        let other =
+            UploadJournal::create(dir.path(), None, &Manifest::new(Some("same".into()))).unwrap();
         assert_ne!(other.id(), journal.id());
         assert_ne!(other.id(), record.id);
     }
@@ -490,6 +525,7 @@ mod tests {
         let manifest = Manifest {
             name: None,
             torrent: None,
+            website: None,
             entries: vec![entry("a.bin", 1)],
         };
         let record = record_upload(dir.path(), &manifest, Some("single")).unwrap();
@@ -500,13 +536,14 @@ mod tests {
     #[test]
     fn a_leftover_journal_beside_its_record_is_not_listed() {
         let dir = tempfile::tempdir().unwrap();
-        let mut journal = UploadJournal::create(dir.path(), None, None, None).unwrap();
+        let mut journal = UploadJournal::create(dir.path(), None, &Manifest::default()).unwrap();
         let id = journal.id().to_string();
         journal.append(&entry("a.bin", 1)).unwrap();
         drop(journal);
         let manifest = Manifest {
             name: None,
             torrent: None,
+            website: None,
             entries: vec![entry("a.bin", 1)],
         };
         write_manifest_file(&record_path(dir.path(), &id), &manifest, false).unwrap();

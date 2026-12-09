@@ -85,6 +85,7 @@ static ENTRY: Shape = Shape::Struct(&[(
 /// The manifest body.
 static MANIFEST: Shape = Shape::Struct(&[
     ("torrent", Shape::Struct(&[])),
+    ("website", Shape::Struct(&[])),
     ("entries", Shape::List(&ENTRY, MAX_MANIFEST_ENTRIES)),
 ]);
 

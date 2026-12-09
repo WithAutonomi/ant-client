@@ -215,6 +215,7 @@ mod tests {
         let manifest = Manifest {
             name: None,
             torrent: None,
+            website: None,
             entries: vec![
                 ManifestEntry {
                     path: Some("a".into()),

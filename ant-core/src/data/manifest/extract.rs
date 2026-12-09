@@ -443,6 +443,7 @@ mod tests {
         let manifest = Manifest {
             name: None,
             torrent: None,
+            website: None,
             entries: vec![entry("a/b"), entry("a/c"), entry("ab"), entry("d")],
         };
         let all = select_entries(&manifest, &[]).unwrap();

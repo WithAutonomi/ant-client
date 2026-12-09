@@ -26,9 +26,11 @@ use super::journal::UploadJournal;
 use super::path::{check_collisions, validate_component, validate_path, PATH_SEPARATOR};
 use super::{
     data_map_address, ContentRef, Manifest, ManifestEntry, ManifestError, TorrentReference,
-    ADDRESS_LEN, MANIFEST_HEADER_LEN, MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES,
-    MAX_PUBLISHED_MAP_CHUNKS, SHA256_LEN,
+    Website, ADDRESS_LEN, MANIFEST_HEADER_LEN, MAX_MANIFEST_ENTRIES, MAX_PUBLISHED_MAP_CHUNKS,
+    SHA256_LEN,
 };
+#[cfg(test)]
+use super::{MAX_MANIFEST_BYTES, MAX_WEBSITE_MANIFEST_BYTES};
 
 /// Capacity of the per-file upload progress channel.
 const UPLOAD_PROGRESS_CAPACITY: usize = 64;
@@ -56,6 +58,10 @@ pub struct BuildOptions {
     pub name: Option<String>,
     /// BitTorrent identity of the same files, when known.
     pub torrent: Option<TorrentReference>,
+    /// Makes the manifest a static website (ADR-0009). Its index must name
+    /// one of the files added. A build that stops early leaves it out: a
+    /// partial site is kept as the files it has.
+    pub website: Option<Website>,
     /// How uploaded files are referenced.
     pub reference_mode: ReferenceMode,
     /// Visibility of the file uploads themselves. `Public` stores each
@@ -76,6 +82,18 @@ pub struct BuildOptions {
     /// manifest becomes the record. A build that cannot create the journal
     /// stops before paying for anything.
     pub history: Option<PathBuf>,
+}
+
+impl BuildOptions {
+    /// The manifest these options describe before any file is added.
+    fn empty_manifest(&self) -> Manifest {
+        Manifest {
+            name: self.name.clone(),
+            torrent: self.torrent.clone(),
+            website: self.website.clone(),
+            entries: Vec::new(),
+        }
+    }
 }
 
 /// Progress during [`ManifestBuilder::finish`].
@@ -314,6 +332,9 @@ impl<'a> ManifestBuilder<'a> {
             budget.add(entry)?;
         }
         check_collisions(names.iter().map(String::as_str)).map_err(ManifestError::Conflict)?;
+        if let Some(website) = &self.options.website {
+            website.check_index(&names)?;
+        }
         budget.ensure_fits()?;
         Ok(budget)
     }
@@ -486,9 +507,11 @@ impl<'a> ManifestBuilder<'a> {
             }
         }
 
+        let stopped_early = cancelled || failure.is_some();
         let mut manifest = Manifest {
             name: self.options.name.clone(),
             torrent: self.options.torrent.clone(),
+            website: self.options.website.clone().filter(|_| !stopped_early),
             entries: std::mem::take(&mut self.entries),
         };
         // Everything canonicalising checks was checked before the first
@@ -497,8 +520,7 @@ impl<'a> ManifestBuilder<'a> {
         if let Err(error) = manifest.canonicalize() {
             failure.get_or_insert((String::new(), error));
         }
-
-        let stopped_early = cancelled || failure.is_some();
+        let stopped_early = stopped_early || failure.is_some();
         let (history_id, history_error) = match journal {
             None => (None, None),
             // Nothing was paid for, so there is nothing to keep.
@@ -543,12 +565,7 @@ impl<'a> ManifestBuilder<'a> {
         let Some(dir) = &self.options.history else {
             return Ok(None);
         };
-        let mut journal = UploadJournal::create(
-            dir,
-            None,
-            self.options.name.as_deref(),
-            self.options.torrent.as_ref(),
-        )?;
+        let mut journal = UploadJournal::create(dir, None, &self.options.empty_manifest())?;
         if let Err(error) = journal.append_all(&self.entries) {
             let _ = journal.discard();
             return Err(error);
@@ -625,7 +642,8 @@ fn file_name_utf8(path: &Path) -> Result<String, ManifestError> {
         .ok_or_else(|| ManifestError::Build(format!("{} has no UTF-8 file name", path.display())))
 }
 
-/// Keeps a build's manifest within [`MAX_MANIFEST_BYTES`] however its
+/// Keeps a build's manifest within its size limit
+/// ([`Manifest::size_limit`]) however its
 /// uploads turn out, so a build that passes preflight never stops for size.
 ///
 /// Each queued file is counted at the largest entry it can end as: its own
@@ -639,6 +657,8 @@ fn file_name_utf8(path: &Path) -> Result<String, ManifestError> {
 struct SizeBudget {
     /// Encoded bytes the manifest can need, as counted so far.
     reserved: usize,
+    /// Encoded bytes the manifest may take.
+    limit: usize,
     /// Each queued file's counted entry, in queue order.
     counted: Vec<usize>,
 }
@@ -646,13 +666,10 @@ struct SizeBudget {
 impl SizeBudget {
     /// The fixed part of a manifest with these options and no entries.
     fn new(options: &BuildOptions) -> Result<Self, ManifestError> {
-        let empty = Manifest {
-            name: options.name.clone(),
-            torrent: options.torrent.clone(),
-            entries: Vec::new(),
-        };
+        let empty = options.empty_manifest();
         Ok(Self {
             reserved: MANIFEST_HEADER_LEN + encoded_len(&empty)? + ENTRY_ARRAY_HEADER_GROWTH,
+            limit: empty.size_limit(),
             counted: Vec::new(),
         })
     }
@@ -673,7 +690,13 @@ impl SizeBudget {
 
     /// Refuse a manifest that could outgrow the limit.
     fn ensure_fits(&self) -> Result<(), ManifestError> {
-        fits(self.reserved)
+        if self.reserved > self.limit {
+            return Err(ManifestError::TooLarge {
+                len: self.reserved,
+                max: self.limit,
+            });
+        }
+        Ok(())
     }
 
     /// Count queued file `index` at its uploaded entry from now on, and
@@ -702,7 +725,7 @@ impl SizeBudget {
             }
         };
         let projected = self.swapped(current, offered);
-        if projected <= MAX_MANIFEST_BYTES {
+        if projected <= self.limit {
             self.reserved = projected;
             Ok(entry.source != previous)
         } else {
@@ -719,17 +742,6 @@ impl SizeBudget {
     fn swapped(&self, old: usize, new: usize) -> usize {
         self.reserved.saturating_sub(old).saturating_add(new)
     }
-}
-
-/// Refuse a manifest of `len` encoded bytes when it exceeds the limit.
-fn fits(len: usize) -> Result<(), ManifestError> {
-    if len > MAX_MANIFEST_BYTES {
-        return Err(ManifestError::TooLarge {
-            len,
-            max: MAX_MANIFEST_BYTES,
-        });
-    }
-    Ok(())
 }
 
 /// An uploaded file's entry with the given size and reference.
@@ -885,11 +897,25 @@ mod tests {
         let manifest = Manifest {
             name: options.name,
             torrent: None,
+            website: None,
             entries: vec![entry],
         };
         let actual = manifest.encode().unwrap().len();
         assert!(actual <= budget.reserved, "{actual} > {}", budget.reserved);
         assert!(budget.reserved - actual <= ENTRY_ARRAY_HEADER_GROWTH);
+    }
+
+    #[test]
+    fn a_website_counts_in_the_fixed_part_and_has_its_own_limit() {
+        let plain = SizeBudget::new(&BuildOptions::default()).unwrap();
+        let site = SizeBudget::new(&BuildOptions {
+            website: Some(Website::new("index.html")),
+            ..BuildOptions::default()
+        })
+        .unwrap();
+        assert!(site.reserved > plain.reserved);
+        assert_eq!(plain.limit, MAX_MANIFEST_BYTES);
+        assert_eq!(site.limit, MAX_WEBSITE_MANIFEST_BYTES);
     }
 
     #[test]

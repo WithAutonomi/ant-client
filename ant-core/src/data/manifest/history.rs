@@ -141,12 +141,7 @@ pub fn record_upload(
     label: Option<&str>,
 ) -> Result<UploadRecord, ManifestError> {
     manifest.validate()?;
-    let mut journal = UploadJournal::create(
-        dir,
-        label,
-        manifest.name.as_deref(),
-        manifest.torrent.as_ref(),
-    )?;
+    let mut journal = UploadJournal::create(dir, label, manifest)?;
     journal.append_all(&manifest.entries)?;
     journal.finish(manifest)
 }
@@ -411,6 +406,15 @@ pub(super) fn repair_names(mut manifest: Manifest) -> Result<Manifest, ManifestE
             names.remove(index);
         }
     }
+    // A site whose index was not recorded, or lost its name, is kept as
+    // the set of files it is.
+    if manifest
+        .website
+        .as_ref()
+        .is_some_and(|website| website.check_index(&names).is_err())
+    {
+        manifest.website = None;
+    }
     manifest.validate()?;
     Ok(manifest)
 }
@@ -546,6 +550,7 @@ mod tests {
         Manifest {
             name: name.map(str::to_owned),
             torrent: None,
+            website: None,
             entries: vec![ManifestEntry {
                 path: Some("a.bin".into()),
                 size: Some(1),
@@ -574,6 +579,7 @@ mod tests {
         let old = Manifest {
             name: Some("old\u{85}set".into()),
             torrent: None,
+            website: None,
             entries: vec![
                 entry("ab", 1),
                 entry("a\u{200C}b", 2),
@@ -626,6 +632,7 @@ mod tests {
         let old = Manifest {
             name: None,
             torrent: None,
+            website: None,
             entries,
         };
         assert!(old.validate().is_err());

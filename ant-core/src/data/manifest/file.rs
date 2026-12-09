@@ -70,6 +70,7 @@ mod tests {
         Manifest {
             name: Some("pack".into()),
             torrent: None,
+            website: None,
             entries: vec![ManifestEntry {
                 path: Some("a".into()),
                 size: None,

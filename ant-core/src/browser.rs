@@ -272,7 +272,9 @@ fn browser_chunk_info(info: &ChunkInfo) -> BrowserChunkInfo {
 
 #[cfg(all(target_arch = "wasm32", feature = "browser-wasm"))]
 mod wasm {
-    use super::file_manifest::{struct_fields, ManifestInput, TorrentInput, TORRENT_FIELD};
+    use super::file_manifest::{
+        struct_fields, ManifestInput, TorrentInput, TORRENT_FIELD, WEBSITE_FIELD,
+    };
     use super::manifest::parse_browser_manifest;
     use super::payment::{payment_quote_hash, verify_storage_quote, BrowserQuoteArtifact};
     use super::protocol::{
@@ -285,6 +287,7 @@ mod wasm {
         BrowserLinkView, BrowserManifestView, BrowserRecord, BrowserRecordInfo, BrowserStagedFile,
         MAX_BROWSER_FILE_BYTES,
     };
+    use crate::data::manifest::Website;
     use ant_protocol::transport::{
         run_iterative_lookup, IterativeLookup, LookupConfig, LookupKey, LookupNode, LookupQuery,
         LookupQueryOutcome,
@@ -677,6 +680,9 @@ mod wasm {
         if input.is_object() {
             let torrent = js_sys::Reflect::get(&input, &JsValue::from_str(TORRENT_FIELD))?;
             reject_unknown_keys(&torrent, struct_fields::<TorrentInput>())
+                .map_err(|e| JsValue::from_str(&e))?;
+            let website = js_sys::Reflect::get(&input, &JsValue::from_str(WEBSITE_FIELD))?;
+            reject_unknown_keys(&website, struct_fields::<Website>())
                 .map_err(|e| JsValue::from_str(&e))?;
         }
         let input: ManifestInput = serde_wasm_bindgen::from_value(input)
@@ -1122,6 +1128,9 @@ pub struct BrowserManifestView {
     /// BitTorrent identity of the same files, hex encoded, when recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub torrent: Option<BrowserTorrentView>,
+    /// Set when the manifest is a static website (ADR-0009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<crate::data::manifest::Website>,
     /// Entries in manifest order.
     pub entries: Vec<BrowserManifestEntryView>,
 }
@@ -1221,6 +1230,7 @@ impl BrowserManifestView {
                 info_hash_v1: t.info_hash_v1.map(hex::encode),
                 info_hash_v2: t.info_hash_v2.map(hex::encode),
             }),
+            website: manifest.website.clone(),
             entries,
         })
     }

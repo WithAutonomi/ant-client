@@ -29,6 +29,14 @@
 //! added within a format version. An unknown variant or an unknown header
 //! version is a hard error so a reader never silently skips a file it cannot
 //! resolve. The normative schema is in ADR-0006.
+//!
+//! # Websites
+//!
+//! A manifest whose [`Manifest::website`] is set describes a static website:
+//! its entries are the site's files and the website names the entry served
+//! at the site's root. Such a manifest is meant to be uploaded as an
+//! ordinary public file, so that a browser shown its address can serve the
+//! site. See ADR-0009.
 
 pub mod link;
 pub mod path;
@@ -86,6 +94,10 @@ pub const MANIFEST_HEADER_LEN: usize = MANIFEST_MAGIC.len() + 1;
 pub const MANIFEST_EXTENSION: &str = "ant";
 /// Largest manifest a decoder will accept.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+/// Largest website manifest an encoder writes. A browser decides whether an
+/// address is a website from the whole manifest, before it shows anything,
+/// so it reads no more than this (ADR-0009).
+pub const MAX_WEBSITE_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 /// Most entries a manifest may hold.
 pub const MAX_MANIFEST_ENTRIES: usize = 100_000;
 /// Encoded size above which tools warn that a manifest link is getting
@@ -112,6 +124,10 @@ pub const TORRENT_INFO_HASH_V1_LEN: usize = 20;
 pub const TORRENT_INFO_HASH_V2_LEN: usize = 32;
 /// Length of an entry's `sha256`.
 pub const SHA256_LEN: usize = 32;
+/// The index a website is given when its creator names none: the document
+/// static site generators and web servers conventionally serve for a
+/// directory.
+pub const DEFAULT_WEBSITE_INDEX: &str = "index.html";
 
 /// A set of files and how to fetch each one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,9 +141,21 @@ pub struct Manifest {
     /// client does with it is a later decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub torrent: Option<TorrentReference>,
+    /// Set when the manifest describes a static website (ADR-0009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<Website>,
     /// Sorted by effective name once encoded. Effective names are unique.
     #[serde(default)]
     pub entries: Vec<ManifestEntry>,
+}
+
+/// What makes a manifest a static website (ADR-0009).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Website {
+    /// Effective name of the entry served at the site's root, such as
+    /// `index.html`. Must name an entry of the same manifest. Its final
+    /// component is also the document a reader serves for a directory.
+    pub index: String,
 }
 
 /// A BitTorrent info hash identifying the same files (BEP 3 and BEP 52).
@@ -237,10 +265,31 @@ pub enum ContentRef {
     },
 }
 
+impl Website {
+    /// A website served from the entry named `index`.
+    pub fn new(index: impl Into<String>) -> Self {
+        Self {
+            index: index.into(),
+        }
+    }
+
+    /// Check that the index names one of the manifest's entries, given
+    /// their effective names. An index that is no entry could only fail
+    /// when the site is opened, so a manifest carrying one is refused.
+    pub fn check_index(&self, names: &[String]) -> Result<(), ManifestError> {
+        if names.contains(&self.index) {
+            Ok(())
+        } else {
+            Err(ManifestError::MissingWebsiteIndex(self.index.clone()))
+        }
+    }
+}
+
 /// Errors from building, encoding, decoding or using a manifest.
 #[derive(Debug, Error)]
 pub enum ManifestError {
-    /// The input exceeds [`MAX_MANIFEST_BYTES`].
+    /// The input exceeds [`MAX_MANIFEST_BYTES`], or a website exceeds
+    /// [`MAX_WEBSITE_MANIFEST_BYTES`].
     #[error("manifest too large: {len} bytes exceeds the {max} byte limit")]
     TooLarge {
         /// Observed length.
@@ -318,6 +367,9 @@ pub enum ManifestError {
     /// A torrent reference is malformed or empty.
     #[error("invalid torrent info hash: {0}")]
     InvalidTorrentHash(String),
+    /// A website's index does not name an entry of its manifest.
+    #[error("the website index {0:?} is not an entry of the manifest")]
+    MissingWebsiteIndex(String),
     /// A filesystem error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -435,6 +487,7 @@ impl Manifest {
         Self {
             name,
             torrent: None,
+            website: None,
             entries: Vec::new(),
         }
     }
@@ -496,6 +549,9 @@ impl Manifest {
         }
         path::check_collisions(names.iter().map(String::as_str))
             .map_err(ManifestError::Conflict)?;
+        if let Some(website) = &self.website {
+            website.check_index(&names)?;
+        }
         Ok(names)
     }
 
@@ -514,6 +570,16 @@ impl Manifest {
         Ok(link)
     }
 
+    /// The most bytes this manifest may encode to: a website is held to
+    /// [`MAX_WEBSITE_MANIFEST_BYTES`], so every browser can open it.
+    pub fn size_limit(&self) -> usize {
+        if self.website.is_some() {
+            MAX_WEBSITE_MANIFEST_BYTES
+        } else {
+            MAX_MANIFEST_BYTES
+        }
+    }
+
     /// Encode to the byte form, validating and sorting first.
     pub fn encode(&self) -> Result<Vec<u8>, ManifestError> {
         let mut canonical = self.clone();
@@ -530,10 +596,11 @@ impl Manifest {
         bytes.extend_from_slice(&MANIFEST_MAGIC);
         bytes.push(MANIFEST_FORMAT_VERSION);
         bytes.extend_from_slice(&body);
-        if bytes.len() > MAX_MANIFEST_BYTES {
+        let max = self.size_limit();
+        if bytes.len() > max {
             return Err(ManifestError::TooLarge {
                 len: bytes.len(),
-                max: MAX_MANIFEST_BYTES,
+                max,
             });
         }
         Ok(bytes)
@@ -612,6 +679,7 @@ mod tests {
         Manifest {
             name: Some("album".into()),
             torrent: None,
+            website: None,
             entries: vec![
                 ManifestEntry {
                     path: Some("photos/b.jpg".into()),
@@ -656,6 +724,7 @@ mod tests {
         let manifest = Manifest {
             name: None,
             torrent: None,
+            website: None,
             entries: vec![ManifestEntry {
                 path: Some("a".into()),
                 size: Some(5),
@@ -694,6 +763,109 @@ mod tests {
         short.extend_from_slice(&[0xc4, 0x1f]);
         short.extend_from_slice(&golden[pos + 2 + 1..]);
         assert!(Manifest::decode(&short).is_err());
+    }
+
+    /// Header; `{"website": {"index": "a"}, "entries": [`; one `Public`
+    /// entry `a`. The website is written between `torrent` and `entries`.
+    const GOLDEN_V1_WEBSITE_HEX: &str = concat!(
+        "c1414e5401",
+        "82a77765627369746581a5696e646578a161",
+        "a7656e747269657391",
+        "82a470617468a161a6736f7572636581a65075626c696381a761646472657373c420",
+        "1111111111111111111111111111111111111111111111111111111111111111",
+    );
+
+    fn website(index: &str) -> Manifest {
+        Manifest {
+            name: None,
+            torrent: None,
+            website: Some(Website::new(index)),
+            entries: vec![ManifestEntry {
+                path: Some("a".into()),
+                size: None,
+                sha256: None,
+                source: ContentRef::Public {
+                    address: [0x11; 32],
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn a_website_encodes_before_the_entries_and_round_trips() {
+        let manifest = website("a");
+        let bytes = manifest.encode().unwrap();
+        assert_eq!(hex::encode(&bytes), GOLDEN_V1_WEBSITE_HEX);
+        assert_eq!(Manifest::decode(&bytes).unwrap(), manifest);
+    }
+
+    #[test]
+    fn no_website_leaves_the_encoding_unchanged() {
+        let bytes = sample().encode().unwrap();
+        assert!(!bytes.windows(b"website".len()).any(|w| w == b"website"));
+    }
+
+    #[test]
+    fn a_website_index_must_name_an_entry() {
+        assert!(matches!(
+            website("missing.html").encode(),
+            Err(ManifestError::MissingWebsiteIndex(index)) if index == "missing.html"
+        ));
+        // A decoder refuses the same manifest written by another encoder.
+        let mut bad = hex::decode(GOLDEN_V1_WEBSITE_HEX).unwrap();
+        let index_at = bad
+            .windows(b"index".len())
+            .position(|w| w == b"index")
+            .unwrap();
+        // The index's one-character value follows its fixstr marker.
+        bad[index_at + b"index".len() + 1] = b'b';
+        assert!(matches!(
+            Manifest::decode(&bad),
+            Err(ManifestError::MissingWebsiteIndex(index)) if index == "b"
+        ));
+    }
+
+    #[test]
+    fn a_website_index_may_be_a_path_less_entrys_address() {
+        let mut manifest = sample();
+        let hex_name = hex::encode(data_map_address(&data_map(9)).unwrap());
+        manifest.website = Some(Website::new(hex_name.clone()));
+        let decoded = Manifest::decode(&manifest.encode().unwrap()).unwrap();
+        assert_eq!(decoded.website, Some(Website::new(hex_name)));
+    }
+
+    #[test]
+    fn a_website_is_held_to_its_own_size_limit() {
+        let mut manifest = sample();
+        assert_eq!(manifest.size_limit(), MAX_MANIFEST_BYTES);
+        manifest.website = Some(Website::new("a.txt"));
+        assert_eq!(manifest.size_limit(), MAX_WEBSITE_MANIFEST_BYTES);
+        // A name long enough to pass the website limit but not the other.
+        let padding = "x".repeat(MAX_WEBSITE_MANIFEST_BYTES);
+        manifest.entries[0].path = Some(format!("{padding}.bin"));
+        let encoded = rmp_serde::to_vec_named(&manifest).unwrap();
+        assert!(encoded.len() > MAX_WEBSITE_MANIFEST_BYTES);
+        assert!(matches!(
+            manifest.encode_canonical(),
+            Err(ManifestError::TooLarge { max, .. }) if max == MAX_WEBSITE_MANIFEST_BYTES
+        ));
+        manifest.website = None;
+        assert!(manifest.encode_canonical().is_ok());
+    }
+
+    #[test]
+    fn a_positional_website_is_refused() {
+        let golden = hex::decode(GOLDEN_V1_WEBSITE_HEX).unwrap();
+        // `{"index": "a"}` (0x81 0xa5 index 0xa1 a) as the array `["a"]`.
+        let map = hex::decode("81a5696e646578a161").unwrap();
+        let at = golden.windows(map.len()).position(|w| w == map).unwrap();
+        let mut positional = golden[..at].to_vec();
+        positional.extend_from_slice(&hex::decode("91a161").unwrap());
+        positional.extend_from_slice(&golden[at + map.len()..]);
+        assert!(matches!(
+            Manifest::decode(&positional),
+            Err(ManifestError::Decode(_))
+        ));
     }
 
     #[test]
@@ -1069,6 +1241,7 @@ mod tests {
         let manifest = Manifest {
             name: Some("r".into()),
             torrent: None,
+            website: None,
             entries: vec![
                 ManifestEntry {
                     path: Some("a".into()),
@@ -1120,6 +1293,7 @@ mod tests {
         let manifest = Manifest {
             name: None,
             torrent: None,
+            website: None,
             entries: vec![ManifestEntry {
                 path: None,
                 size: None,

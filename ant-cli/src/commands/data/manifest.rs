@@ -20,8 +20,8 @@ use ant_core::data::{
     read_manifest_file, record_upload, select_entries, write_manifest_file, BuildEvent,
     BuildOptions, BuildResult, Client, ContentRef, DownloadEvent, EntryStatus, ExtractEvent,
     ExtractOptions, Link, Manifest, ManifestBuilder, ManifestError, PaymentMode, RecordState,
-    ReferenceMode, TorrentReference, UploadEvent, UploadRecord, Visibility,
-    MANIFEST_LINK_RECOMMENDED_MAX_BYTES,
+    ReferenceMode, TorrentReference, UploadEvent, UploadRecord, Visibility, Website,
+    DEFAULT_WEBSITE_INDEX, MANIFEST_LINK_RECOMMENDED_MAX_BYTES,
 };
 use clap::Subcommand;
 use serde_json::json;
@@ -92,6 +92,18 @@ pub enum ManifestAction {
         /// characters for v1, 64 for v2. Repeat to give both.
         #[arg(long = "torrent-hash", value_name = "HEX")]
         torrent_hashes: Vec<String>,
+        /// Mark the manifest as a static website served from INDEX, a file
+        /// it lists (default: index.html). Upload the manifest with
+        /// `ant file upload <manifest> --public` and a browser shown that
+        /// address serves the site. Anyone with the manifest can read every
+        /// file in it.
+        #[arg(
+            long,
+            value_name = "INDEX",
+            num_args = 0..=1,
+            default_missing_value = DEFAULT_WEBSITE_INDEX
+        )]
+        website: Option<String>,
         /// Force merkle batch payment regardless of chunk count.
         #[arg(long, conflicts_with = "no_merkle")]
         merkle: bool,
@@ -210,6 +222,7 @@ impl ManifestAction {
                 public_files,
                 embed_public,
                 torrent_hashes,
+                website,
                 overwrite,
                 link,
                 ..
@@ -217,6 +230,7 @@ impl ManifestAction {
                 // Nothing to upload: a manifest over already-public files.
                 let mut manifest = Manifest::new(name);
                 manifest.torrent = parse_torrent_hashes(&torrent_hashes)?;
+                manifest.website = website.map(Website::new);
                 for spec in &public_files {
                     let (address, path) = parse_public_file(spec)?;
                     manifest.entries.push(ant_core::data::ManifestEntry {
@@ -268,6 +282,7 @@ impl ManifestAction {
                 public_files,
                 embed_public,
                 torrent_hashes,
+                website,
                 merkle,
                 no_merkle,
                 overwrite,
@@ -292,6 +307,7 @@ impl ManifestAction {
                         public_files,
                         embed_public,
                         torrent: parse_torrent_hashes(&torrent_hashes)?,
+                        website: website.map(Website::new),
                         payment_mode,
                         overwrite,
                         link,
@@ -435,6 +451,7 @@ fn report_exported(
                 "manifest_file": out.display().to_string(),
                 "name": manifest.name,
                 "torrent": torrent_json(manifest),
+                "website": manifest.website,
                 "entries": entries_json(manifest)?,
                 "embedded_entries": embedded,
                 "public_entries": manifest.entries.len() - embedded,
@@ -470,6 +487,7 @@ struct CreateArgs {
     public_files: Vec<String>,
     embed_public: Vec<String>,
     torrent: Option<TorrentReference>,
+    website: Option<Website>,
     payment_mode: PaymentMode,
     overwrite: bool,
     link: bool,
@@ -491,6 +509,7 @@ async fn create(client: &Client, args: CreateArgs, json: bool) -> anyhow::Result
     let options = BuildOptions {
         name,
         torrent: args.torrent,
+        website: args.website,
         reference_mode: if args.compact {
             ReferenceMode::Compact
         } else {
@@ -830,6 +849,7 @@ fn report_created(
             "manifest_file": out.display().to_string(),
             "name": manifest.name,
                 "torrent": torrent_json(manifest),
+                "website": manifest.website,
             "entries": entries_json(manifest)?,
             "total_size": manifest.total_size(),
             "link": link_text.as_ref().map(|(link, _)| link),
@@ -861,6 +881,13 @@ fn report_created(
     );
     if let Some(id) = history_id {
         println!("Recorded as {id} (ant manifest download {id} --output <directory>)");
+    }
+    if let Some(website) = &manifest.website {
+        println!(
+            "Website served from {}. Give it an address: ant file upload {} --public",
+            website.index,
+            out.display()
+        );
     }
     if let Some((link, len)) = link_text {
         warn_if_long_link(len);
@@ -949,6 +976,7 @@ fn show(manifest: &Manifest, json: bool) -> anyhow::Result<()> {
             serde_json::to_string_pretty(&json!({
                 "name": manifest.name,
                 "torrent": torrent_json(manifest),
+                "website": manifest.website,
                 "total_size": manifest.total_size(),
                 "entries": entries_json(manifest)?,
             }))?
@@ -963,6 +991,9 @@ fn show(manifest: &Manifest, json: bool) -> anyhow::Result<()> {
         if let Some(v2) = torrent.info_hash_v2 {
             println!("Torrent: v2 {}", hex::encode(v2));
         }
+    }
+    if let Some(website) = &manifest.website {
+        println!("Website: serves {}", website.index);
     }
     println!("Entries: {}", manifest.entries.len());
     if let Some(total) = manifest.total_size() {
@@ -1315,6 +1346,7 @@ mod tests {
             let manifest = Manifest {
                 name: Some(name.into()),
                 torrent: None,
+                website: None,
                 entries: vec![ant_core::data::ManifestEntry {
                     path: Some("valid.bin".into()),
                     size: None,
@@ -1450,6 +1482,7 @@ mod tests {
         let manifest = Manifest {
             name: Some("partial".into()),
             torrent: None,
+            website: None,
             entries: vec![ant_core::data::ManifestEntry {
                 path: Some("completed.bin".into()),
                 size: Some(10),
@@ -1502,6 +1535,7 @@ mod tests {
         let manifest = Manifest {
             name: Some("partial".into()),
             torrent: None,
+            website: None,
             entries: vec![ant_core::data::ManifestEntry {
                 path: Some("completed.bin".into()),
                 size: Some(10),
@@ -1583,6 +1617,7 @@ mod tests {
             public_files: vec!["ab".repeat(32)],
             embed_public: vec![],
             torrent_hashes: vec![],
+            website: None,
             merkle: false,
             no_merkle: false,
             overwrite: false,

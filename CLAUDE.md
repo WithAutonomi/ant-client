@@ -171,6 +171,9 @@ cargo run --bin ant -- --help  # Run the CLI
   build journals each completed upload to `<id>.ant.partial` before paying for the next, so a
   crash loses no paid upload; journals list as unfinished records.
   See `docs/adr/ADR-0006-file-manifests-and-links.md`.
+  The one exception is a website (`ant manifest create --website`): its `.ant` file is uploaded
+  as an ordinary public file, and a browser that opens that address serves the site. Native
+  commands still treat the address as a file. See `docs/adr/ADR-0009-static-websites.md`.
 - **Log forwarding is opt-in and node-logging-dependent**: `ant node logs forward enable` is the
   consent act. It only forwards nodes whose `NodeConfig.log_dir` is `Some` — node file logging is
   off unless the node was added with `--log-dir-path` — and reports the nodes it is skipping.

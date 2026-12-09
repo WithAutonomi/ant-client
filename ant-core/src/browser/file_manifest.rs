@@ -7,7 +7,7 @@ use super::manifest::MAX_SAFE_JS_INTEGER;
 use super::BrowserManifestView;
 use crate::data::manifest::{
     self, embedded_len, is_embeddable, ContentRef, Link, Manifest, ManifestEntry, ManifestError,
-    TorrentReference, MANIFEST_LINK_RECOMMENDED_MAX_BYTES, MAX_EMBEDDED_ROOT_MAP_BYTES,
+    TorrentReference, Website, MANIFEST_LINK_RECOMMENDED_MAX_BYTES, MAX_EMBEDDED_ROOT_MAP_BYTES,
     MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES, MAX_PUBLISHED_MAP_CHUNKS, SHA256_LEN,
 };
 use self_encryption::DataMap;
@@ -23,6 +23,8 @@ use xor_name::XorName;
 /// The [`ManifestInput`] field holding a [`TorrentInput`], as JavaScript
 /// names it.
 pub const TORRENT_FIELD: &str = "torrent";
+/// The [`ManifestInput`] field holding a [`Website`], as JavaScript names it.
+pub const WEBSITE_FIELD: &str = "website";
 
 /// Why [`ManifestInput::create`] refused its input.
 #[derive(Debug, Error)]
@@ -137,6 +139,9 @@ pub struct ManifestInput {
     pub name: Option<String>,
     /// The BitTorrent identity of the same files.
     pub torrent: Option<TorrentInput>,
+    /// Makes the manifest a static website served from `index`, the
+    /// effective name of one of its entries (ADR-0009).
+    pub website: Option<Website>,
     /// The files, in any order; encoding sorts them.
     pub entries: Vec<EntryInput>,
 }
@@ -224,6 +229,7 @@ impl ManifestInput {
         let mut manifest = Manifest {
             name: self.name,
             torrent,
+            website: self.website,
             entries,
         };
         // Validated and sorted once: the view lists entries in the order the
@@ -385,6 +391,7 @@ mod tests {
     fn embedded(size: Option<u64>, data_map: Vec<u8>) -> ManifestInput {
         ManifestInput {
             name: None,
+            website: None,
             torrent: None,
             entries: vec![EntryInput::Embedded {
                 path: Some("file".into()),
@@ -399,6 +406,7 @@ mod tests {
     fn browser_inputs_round_trip_through_native_format() {
         let created = ManifestInput {
             name: Some("files".into()),
+            website: None,
             torrent: None,
             entries: vec![
                 EntryInput::Public {
@@ -432,10 +440,39 @@ mod tests {
     }
 
     #[test]
+    fn a_website_round_trips_and_needs_its_index() {
+        let site = |index: &str| ManifestInput {
+            name: None,
+            website: Some(Website::new(index)),
+            torrent: None,
+            entries: vec![EntryInput::Public {
+                path: Some("index.html".into()),
+                size: None,
+                sha256: None,
+                address: "ab".repeat(32),
+            }],
+        };
+        let created = site("index.html").create().expect("site");
+        let website = Some(Website::new("index.html"));
+        assert_eq!(created.manifest.website, website);
+        assert_eq!(
+            Manifest::decode(&created.bytes).expect("decode").website,
+            website
+        );
+        assert!(matches!(
+            site("home.html").create(),
+            Err(ManifestInputError::Manifest(
+                ManifestError::MissingWebsiteIndex(_)
+            ))
+        ));
+    }
+
+    #[test]
     fn browser_inputs_use_portable_paths_and_exact_sizes() {
         for (path, size) in [("../escape", 10), ("ok", u64::MAX)] {
             assert!(ManifestInput {
                 name: None,
+                website: None,
                 torrent: None,
                 entries: vec![EntryInput::Public {
                     path: Some(path.into()),
@@ -454,6 +491,7 @@ mod tests {
         for sha256 in ["zz".repeat(SHA256_LEN), "ab".repeat(SHA256_LEN - 1)] {
             let error = ManifestInput {
                 name: None,
+                website: None,
                 torrent: None,
                 entries: vec![EntryInput::Public {
                     path: None,
@@ -475,8 +513,9 @@ mod tests {
     fn struct_fields_are_the_names_javascript_uses() {
         assert_eq!(
             struct_fields::<ManifestInput>(),
-            ["name", TORRENT_FIELD, "entries"]
+            ["name", TORRENT_FIELD, WEBSITE_FIELD, "entries"]
         );
+        assert_eq!(struct_fields::<Website>(), ["index"]);
         assert_eq!(
             struct_fields::<TorrentInput>(),
             ["infoHashV1", "infoHashV2"]
@@ -488,6 +527,7 @@ mod tests {
         // Enough chunks that the link form shrinks the map.
         let input = ManifestInput {
             name: None,
+            website: None,
             torrent: None,
             entries: vec![EntryInput::Embedded {
                 path: None,
@@ -517,6 +557,7 @@ mod tests {
             .collect();
         let error = ManifestInput {
             name: None,
+            website: None,
             torrent: None,
             entries,
         }
@@ -595,6 +636,7 @@ mod tests {
         let v2 = "cd".repeat(manifest::TORRENT_INFO_HASH_V2_LEN);
         let with_torrent = |info_hash_v1: Option<&str>, info_hash_v2: Option<&str>| ManifestInput {
             name: None,
+            website: None,
             torrent: Some(TorrentInput {
                 info_hash_v1: info_hash_v1.map(Into::into),
                 info_hash_v2: info_hash_v2.map(Into::into),

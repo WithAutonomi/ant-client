@@ -16,7 +16,7 @@ use ant_core::data::{
     list_uploads, load_upload, manifest_link, parse_link, plan_compaction, publish_data_maps,
     read_manifest_file, write_manifest_file, BuildEvent, BuildOptions, Client, ContentRef,
     EntryStatus, ExtractOptions, Link, Manifest, ManifestBuilder, ManifestEntry, ManifestError,
-    PaymentMode, RecordState, ReferenceMode, Visibility, MAX_EMBEDDED_ROOT_MAP_BYTES,
+    PaymentMode, RecordState, ReferenceMode, Visibility, Website, MAX_EMBEDDED_ROOT_MAP_BYTES,
 };
 use self_encryption::{shrink_data_map, ChunkInfo, DataMap};
 use serial_test::serial;
@@ -113,6 +113,7 @@ async fn manifest_round_trips_through_file_and_link() {
         BuildOptions {
             name: Some("tree".into()),
             torrent: None,
+            website: None,
             reference_mode: ReferenceMode::Embedded,
             visibility: Visibility::Private,
             payment_mode: PaymentMode::Auto,
@@ -256,6 +257,7 @@ async fn uploads_record_sha256_and_extraction_checks_it() {
         BuildOptions {
             name: Some("hashed".into()),
             torrent: None,
+            website: None,
             reference_mode: ReferenceMode::Embedded,
             visibility: Visibility::Private,
             payment_mode: PaymentMode::Auto,
@@ -508,6 +510,55 @@ async fn failed_build_keeps_completed_uploads_for_history_and_extraction() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
+async fn a_website_build_checks_its_index_before_paying() {
+    let (client, testnet) = setup().await;
+
+    let site = TempDir::new().unwrap();
+    fs::write(site.path().join("index.html"), vec![0x3cu8; FILE_BYTES]).unwrap();
+    fs::write(site.path().join("style.css"), vec![0x2eu8; FILE_BYTES]).unwrap();
+    let build = |index: &str, history: &Path| {
+        let mut builder = ManifestBuilder::new(
+            &client,
+            BuildOptions {
+                website: Some(Website::new(index)),
+                visibility: Visibility::Public,
+                history: Some(history.to_path_buf()),
+                ..Default::default()
+            },
+        );
+        builder.add_directory(site.path(), None).unwrap();
+        builder
+    };
+
+    // An index that names no file fails before anything is paid for.
+    let history = TempDir::new().unwrap();
+    let missing = build("home.html", history.path()).finish(None).await;
+    assert!(
+        matches!(missing, Err(ManifestError::MissingWebsiteIndex(ref index)) if index == "home.html"),
+        "{missing:?}"
+    );
+    assert!(fs::read_dir(history.path()).unwrap().next().is_none());
+
+    // A complete build carries the website into its bytes and its record.
+    let built = build("index.html", history.path())
+        .finish(None)
+        .await
+        .expect("build site");
+    let website = Some(Website::new("index.html"));
+    assert_eq!(built.manifest.website, website);
+    let decoded = Manifest::decode(&built.manifest.encode().unwrap()).unwrap();
+    assert_eq!(decoded.website, website);
+    let record = load_upload(history.path(), built.history_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.manifest.website, website);
+
+    drop(client);
+    testnet.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
 async fn compact_mode_uses_public_addresses_only_when_the_datamap_is_on_the_network() {
     let (client, testnet) = setup().await;
 
@@ -527,6 +578,7 @@ async fn compact_mode_uses_public_addresses_only_when_the_datamap_is_on_the_netw
         BuildOptions {
             name: None,
             torrent: None,
+            website: None,
             reference_mode: ReferenceMode::Compact,
             visibility: Visibility::Private,
             payment_mode: PaymentMode::Auto,
@@ -557,6 +609,7 @@ async fn compact_mode_uses_public_addresses_only_when_the_datamap_is_on_the_netw
         BuildOptions {
             name: None,
             torrent: None,
+            website: None,
             reference_mode: ReferenceMode::Embedded,
             visibility: Visibility::Public,
             payment_mode: PaymentMode::Auto,
@@ -736,6 +789,7 @@ async fn embedded_root_identity_is_the_published_address() {
     let manifest = Manifest {
         name: None,
         torrent: None,
+        website: None,
         entries: vec![ManifestEntry {
             path: Some("big.bin".into()),
             size: None,
